@@ -1,0 +1,6 @@
+# Опциональные зависимости для GLiNER и локального RAG.
+-r ../requirements.txt
+gliner>=0.2.20,<0.3
+llama-cpp-python>=0.3,<0.4
+# Нужен для преобразования SentencePiece-токенизатора mDeBERTa.
+protobuf>=4
