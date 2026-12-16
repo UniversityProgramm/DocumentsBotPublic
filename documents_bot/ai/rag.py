@@ -263,6 +263,98 @@ def _trim_unrequested_footnote_font(question, answer):
     return replace(answer, text="\n\n".join(filter(None, (result.text, answer.notice))), sources=result.sources)
 
 
+SUMMARY_LIMIT = 320
+SUMMARY_CONDITION = (r'если|в случае|при условии|за исключением|исключени\w*|кроме|'
+                     r'однако|но|(?:настоящее )?правило не распространяется')
+SUMMARY_DEPENDENT_START = re.compile(
+    rf'^(?:{SUMMARY_CONDITION}|при этом|также|указанн\w*|эт\w*|он[аи]?|они|данн\w*|'
+    r'такой|такая|такие|в таком случае)\b', re.I)
+SUMMARY_FOLLOWING_CONDITION = re.compile(rf'^(?:{SUMMARY_CONDITION})\b', re.I)
+SUMMARY_FOLLOWING_EXCEPTION = re.compile(
+    r'\b(?:исключен\w*|запрещ\w*|не\s+(?:допуска\w*|применя\w*|'
+    r'распространя\w*|разреш\w*|действ\w*))\b', re.I)
+SUMMARY_SCOPE = re.compile(
+    rf'\b(?:{SUMMARY_CONDITION}|только|лишь|не|ни|запрещ\w*|исключен\w*|'
+    r'обязан[аыо]?|долж[а-яё]*|при (?!этом\b)\w+)\b', re.I)
+SUMMARY_ABBREVIATION = re.compile(r'(?i:\b(?:им|пп?|подп|ст|см|рис|табл|гг?)\.)$|(?:\b[А-ЯЁA-Z]\.){1,2}$')
+
+
+def _complete_summary_text(text: str) -> bool:
+    return bool(text and len(text) <= SUMMARY_LIMIT and re.match(r'^[А-ЯЁA-Z«]', text)
+                and re.search(r'[.!?]$', text) and not SUMMARY_ABBREVIATION.search(text)
+                and '…' not in text and '...' not in text
+                and text.count('«') == text.count('»') and text.count('(') == text.count(')'))
+
+
+def _summary_sentences(text: str):
+    start = 0
+    for boundary in PASSAGE_BREAK.finditer(text):
+        sentence = text[start:boundary.start()].strip()
+        if not SUMMARY_ABBREVIATION.search(sentence):
+            yield start, boundary.start(), sentence
+            start = boundary.end()
+    yield start, len(text), text[start:].strip()
+
+
+def _numbered_summary_candidates(source: SearchResult, text: str):
+    # Keep offsets in the original normalized fragment. Substrings from a
+    # different page or outside a confirmed sentence never enter selection.
+    fragment = _normalized_excerpt(source.fragment or '')
+    position = fragment.find(text)
+    if position < 0 or position != fragment.rfind(text):
+        return
+    limit = position + len(text)
+    markers = list(CLAUSE_NUMBER.finditer(fragment))
+    if not markers:
+        return
+    prefix_end = markers[0].start()
+    if position < prefix_end:
+        prefix = fragment[:prefix_end].rstrip()
+        following = fragment[markers[0].end():markers[1].start() if len(markers) > 1 else None]
+        if not (SUMMARY_FOLLOWING_CONDITION.match(following) or SUMMARY_FOLLOWING_EXCEPTION.search(following)):
+            sentences = list(_summary_sentences(prefix))
+            # Preserve the complete contextual opening when it is short.
+            if (len(sentences) == 2 and re.match(r'^При\s+\S+', prefix) and _complete_summary_text(prefix)
+                    and all(_complete_summary_text(sentence) for _, _, sentence in sentences)):
+                yield replace(source, excerpt=prefix), prefix
+            else:
+                # The opening can start mid-rule. Only take an already visible
+                # sentence with an observed left boundary and no omitted qualifier.
+                for start, end, sentence in sentences[1:]:
+                    remainder = prefix[:start] + prefix[end:]
+                    if (position <= start and end <= limit and _complete_summary_text(sentence)
+                            and not SUMMARY_DEPENDENT_START.match(sentence)
+                            and not SUMMARY_SCOPE.search(remainder)):
+                        yield source, sentence
+
+    for marker_index, marker in enumerate(markers):
+        if not position <= marker.start() < limit:
+            continue
+        has_next = marker_index + 1 < len(markers)
+        end = markers[marker_index + 1].start() if has_next else len(fragment)
+        clause = fragment[marker.end():end].rstrip()
+        if SUMMARY_DEPENDENT_START.match(clause):
+            continue
+        if has_next:
+            next_end = markers[marker_index + 2].start() if marker_index + 2 < len(markers) else None
+            following = fragment[markers[marker_index + 1].end():next_end]
+            if SUMMARY_FOLLOWING_CONDITION.match(following) or SUMMARY_FOLLOWING_EXCEPTION.search(following):
+                continue
+        elif source.continuation is not None or SUMMARY_FOLLOWING_EXCEPTION.search(clause):
+            continue
+        if _complete_summary_text(clause) and (has_next or marker.end() + len(clause) <= limit):
+            visible = replace(source, excerpt=fragment[marker.start():end].rstrip())
+            yield visible, clause
+            continue
+        # A long point may contain several separate actions. Expose its first
+        # sentence only if it is already visible and the remainder leaves its
+        # scope intact. The original, wider excerpt stays attached to it.
+        _, sentence_end, sentence = next(_summary_sentences(clause))
+        if (sentence_end < len(clause) and marker.end() + sentence_end <= limit
+                and _complete_summary_text(sentence) and not SUMMARY_SCOPE.search(clause[sentence_end:])):
+            yield source, sentence
+
+
 def _summary_candidates(sources):
     candidates = []
     for index, source in enumerate(sources):
@@ -276,82 +368,30 @@ def _summary_candidates(sources):
             continue
         if index + 1 < len(sources) and sources[index + 1].id == source.id:
             following = _normalized_excerpt(sources[index + 1].excerpt)
-            if re.match(r'^(?:если|в случае|при условии|за исключением|кроме|однако|но)\b', following, re.I):
+            if SUMMARY_FOLLOWING_CONDITION.match(following):
                 continue
-        # A merged excerpt may contain several numbered clauses. Only expose a
-        # complete clause bounded on both sides in the original fragment.
-        if re.search(r'\s+\d+\.\d+(?:\.\d+)*\s+', text) and source.fragment and not source.table_cells:
-            fragment = _normalized_excerpt(source.fragment)
-            position = fragment.find(text)
-            markers = list(re.finditer(r'(?<!\S)\d+\.\d+(?:\.\d+)*\s+', fragment))
-            if position >= 0:
-                # The fragment can start within the previous clause. A complete
-                # opening block ending at the next clause is still useful when
-                # its first sentence explicitly states its own context.
-                if markers and position < markers[0].start():
-                    prefix = fragment[:markers[0].start()].strip()
-                    following = fragment[markers[0].end():markers[1].start() if len(markers) > 1 else None]
-                    sentences = PASSAGE_BREAK.split(prefix)
-                    if (len(sentences) == 2 and len(prefix) <= 320
-                            and re.match(r'^При\s+\S+', prefix)
-                            and all(re.search(r'[.!?]$', sentence) for sentence in sentences)
-                            and not re.search(r'\b(?:исключен\w*|запрещ\w*|не\s+(?:допуска\w*|'
-                                              r'применя\w*|распространя\w*|разреш\w*|действ\w*))\b', following, re.I)
-                            and not re.match(r'^(?:если|в случае|при условии|за исключением|кроме|'
-                                             r'однако|но)\b', following, re.I)
-                            and '…' not in prefix and '...' not in prefix
-                            and prefix.count('«') == prefix.count('»')
-                            and prefix.count('(') == prefix.count(')')):
-                        candidates.append((replace(source, excerpt=prefix), prefix))
-                for marker_index, (start, end) in enumerate(zip(markers, markers[1:])):
-                    if not (position <= start.start() < position + len(text)):
-                        continue
-                    clause = fragment[start.end():end.start()].strip()
-                    next_end = markers[marker_index + 2].start() if marker_index + 2 < len(markers) else None
-                    following = fragment[end.end():next_end]
-                    if re.match(r'^(?:если|в случае|при условии|за исключением|исключени\w*|'
-                                r'кроме|однако|но|правило не распространяется|'
-                                r'настоящее правило не распространяется)\b', following, re.I) or re.search(
-                                    r'\b(?:исключен\w*|запрещ\w*|не\s+(?:допуска\w*|применя\w*|'
-                                    r'распространя\w*|разреш\w*|действ\w*))\b', following, re.I):
-                        continue
-                    if not (clause and len(clause) <= 320 and re.match(r'^[А-ЯЁA-Z«]', clause)
-                            and not re.match(r'^(?:если|в случае|при условии|за исключением|исключени\w*|'
-                                             r'кроме|однако|но|правило не распространяется|'
-                                             r'настоящее правило не распространяется)\b', clause, re.I)
-                            and re.search(r'[.!?]$', clause) and '…' not in clause and '...' not in clause
-                            and not re.search(r'\bим\.$|(?:\b[А-ЯЁA-Z]\.){1,2}$', clause)
-                            and clause.count('«') == clause.count('»')
-                            and clause.count('(') == clause.count(')')):
-                        continue
-                    visible = replace(source, excerpt=fragment[start.start():end.start()].strip())
-                    candidates.append((visible, clause))
-            continue
         # A clause number is not part of the sentence shown in the answer.
         number = CLAUSE_NUMBER.match(text)
+        if (CLAUSE_NUMBER.search(text, number.end() if number else 0)
+                or number and len(text[number.end():]) > SUMMARY_LIMIT):
+            candidates.extend(_numbered_summary_candidates(source, text))
+            continue
         if number:
             text = text[number.end():]
-        if re.search(r'\s+\d+\.\d+(?:\.\d+)*\s+', text):
-            continue
         fragment = _normalized_excerpt(source.fragment or '')
         position = fragment.find(text)
         if position >= 0:
             following = fragment[position + len(text):].lstrip()
-            if re.match(r'^(?:если|в случае|при условии|за исключением|кроме|однако|но)\b', following, re.I):
+            if SUMMARY_FOLLOWING_CONDITION.match(following):
                 continue
-        if source.table_cells or not text or not re.match(r'^[А-ЯЁA-Z«]', text):
+        if not _complete_summary_text(text):
             continue
-        if (re.search(r'\bим\.$|(?:\b[А-ЯЁA-Z]\.){1,2}$', text)
-                or text.count('«') != text.count('»')
-                or text.count('(') != text.count(')')):
+        parts = list(_summary_sentences(text))
+        if any(not re.search(r'[.!?]$', part) for _, _, part in parts):
             continue
-        parts = PASSAGE_BREAK.split(text)
-        if any(not re.search(r'[.!?]$', part) for part in parts):
+        if len(parts) > 2 or SUMMARY_DEPENDENT_START.match(text):
             continue
-        if (len(parts) > 2 or re.match(r'^(?:если|при условии|за исключением|кроме|однако|но|также|указанн\w*|эт\w*)\b', text, re.I)):
-            continue
-        if len(text) <= 320 and '…' not in text and '...' not in text:
-            candidates.append((source, text))
+        candidates.append((source, text))
     return candidates
 
 
@@ -445,6 +485,20 @@ def _remove_unrelated_passages(question: str, answer: GroundedAnswer) -> Grounde
             continue
         text = _quote_text(source).lower().replace('ё', 'е')
         if kind == 'illustration':
+            # A nearby illustration rule in the same extracted fragment does
+            # not make an explicitly table-only excerpt part of that rule.
+            table_only = (re.search(r'\bтаблиц', text)
+                          and (not re.search(r'\b(?:рисунк|иллюстрац)', text)
+                               or re.search(r'\bпример\s+оформлен\w*\s+таблиц', text)))
+            fragment_text = _normalized_excerpt((source.fragment or '').lower().replace('ё', 'е'))
+            excerpt_text = _normalized_excerpt(text)
+            # Preserve an explicitly linked illustration condition immediately
+            # following this excerpt, but not an unrelated earlier rule.
+            linked_condition = re.search(
+                re.escape(excerpt_text) + r'\s*(?:для|при|если)\b[^.!?]{0,120}\b(?:рисунк|иллюстрац)',
+                fragment_text) if excerpt_text else None
+            if source.id == primary.id and table_only and not linked_condition:
+                continue
             # A different document or a genuinely related condition can add to the rule.
             context = (source.fragment or text).lower().replace('ё', 'е')
             # A selected sentence can omit its subject, for example an
@@ -458,7 +512,9 @@ def _remove_unrelated_passages(question: str, answer: GroundedAnswer) -> Grounde
             clause = fragment[previous[-1].end():next_marker.start() if next_marker else None] if previous else ''
             illustration_clause = re.search(r'\b(?:рисунк|иллюстрац)', clause)
             formula_clause = re.search(r'\b(?:формул|уравнен)', clause) and not illustration_clause
-            if (source.id != primary.id or re.search(r'\b(?:част\w*[^.!?]{0,40}рисунк|рисунк\w*[^.!?]{0,40}част)', context)
+            if (source.id != primary.id
+                    or (re.search(r'\bтаблиц', text) and re.search(r'\b(?:рисунк|иллюстрац)', text))
+                    or re.search(r'\b(?:част\w*[^.!?]{0,40}рисунк|рисунк\w*[^.!?]{0,40}част)', context)
                     or (not formula_clause and (illustration_clause or not re.search(r'\b(?:таблиц|формул)', text)))):
                 kept.append(source)
         elif kind == 'calculation':
@@ -935,7 +991,7 @@ class RAGAnswerer:
                 sentence = candidates[i - 1][1]
                 sentences.setdefault(_normalized_excerpt(sentence), sentence)
             summary = ' '.join(sentences.values())
-            if len(summary) > 320:
+            if len(summary) > SUMMARY_LIMIT:
                 return answer
             if any(callable(getattr(fact, 'matches', None)) and not fact.matches(summary) for fact in facts):
                 return answer

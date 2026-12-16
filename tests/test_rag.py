@@ -204,9 +204,84 @@ def test_summary_recovers_complete_numbered_clause_from_fragment():
 
 def test_summary_never_extracts_clause_without_closing_boundary():
     from documents_bot.ai.rag import _summary_candidates
-    excerpt = 'Записи ведут ежедневно. 6.2 Форма указана в приложении.'
+    excerpt = 'Записи ведут ежедневно. 6.2 Форма указана в приложении и изменяется в зависимости от'
     source = SearchResult('one.pdf', 'Правила', excerpt, 11, None, fragment=excerpt)
     assert _summary_candidates([source]) == []
+
+
+@pytest.mark.parametrize('number,page,opening,fact,closing', [
+    (1, 8, '– решение Комиссии. Секретарь Комиссии оформляет протоколы Комиссии. '
+     'Протоколы подписываются председательствующим и секретарем Комиссии. ',
+     'Протоколы хранятся у секретаря Комиссии 5 лет.',
+     ' 4.8 Решение Комиссии доводится до сведения обучающегося.'),
+    (9, 14, '4.7 При восстановлении в состав обучающихся общая продолжительность обучения обучающегося '
+     'на бесплатной основе не должна превышать срока, установленного учебным планом освоения '
+     'образовательной программы (с учетом формы обучения), более, чем на 1 учебный год. 4.8 ',
+     'Заявление о восстановлении, поданное в деканат факультета / дирекцию института (филиала) / '
+     'Многопрофильного колледжа, рассматривается аттестационной комиссией факультета/института '
+     '(филиала)/Многопрофильного колледжа в недельный срок.',
+     ' При этом выполняющим обязанности заместителя декана факультета / директора института (филиала) '
+     'по учебной работе / заместителем директора по учебной работе Многопрофильного колледжа устанавливаются '
+     'курс обучения, академическая разница в учебных планах и сроки ее ликвидации, а также основа обучения '
+     '(платная/бесплатная), о чем делается соответствующая запись на заявлении восстанавливающегося.'),
+    (12, 9, '2.21 Обучающийся по индивидуальному учебному плану обязан добросовестно осваивать '
+     'образовательную программу, ВЫПОЛНЯТЬ индивидуальный учебный план, в том числе выполнять задания, '
+     'посещать предусмотренные рейтинг-планом учебные занятия, осуществлять самостоятельную подготовку к занятиям. '
+     '2.22 Ответственность за выполнение индивидуального учебного плана лежит на обучающемся. 2.23 ',
+     'Контроль за выполнением обучающимся индивидуального учебного плана осуществляют деканы факультетов '
+     '(директора институтов).', ''),
+], ids=['protocols', 'readmission', 'plan-control'])
+def test_summary_preserves_confirmed_pdf_fact(monkeypatch, number, page, opening, fact, closing):
+    import asyncio
+
+    import documents_bot.ai.rag as rag
+    from documents_bot.core.scenario import select_answer
+    from scripts.evaluate_corpus_quality import CASE_EVIDENCE, CASES
+
+    question, document, _ = CASES[number - 1]
+    fragment = opening + fact + closing
+    excerpt = fact + closing if number == 1 else opening + fact
+    source = SearchResult(document + '.pdf', document, excerpt, page,
+                          'https://example.org/' + document + '.pdf', fragment=fragment)
+    monkeypatch.setattr(rag, '_candidate_passages', lambda question, sources: list(sources))
+
+    class Model(RecordingModel):
+        def create_chat_completion(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                content = {'evidence': [1]}
+            else:
+                sentences = json.loads(kwargs['messages'][1]['content'])['sentences']
+                content = {'summary': [sentence['id'] for sentence in sentences if sentence['text'] == fact]}
+            return {'choices': [{'message': {'content': json.dumps(content, ensure_ascii=False)}}]}
+
+    class Queue:
+        async def run(self, generate, *args):
+            return generate(*args)
+
+    model = Model()
+    answerer = RAGAnswerer('unused', model_factory=lambda **kwargs: model, include_summary=True)
+    selection = asyncio.run(select_answer(question, [source], 'rag_summary', answerer, Queue()))
+    assert len(model.calls) == 2
+    assert all(marker in selection.summary.casefold() for marker in CASE_EVIDENCE[number])
+    assert selection.summary == fact
+    assert any(fact in item.excerpt for item in selection.sources)
+    assert [(item.page, item.download_url) for item in selection.summary_sources] == [(page, source.download_url)]
+
+
+@pytest.mark.parametrize('qualifier', [
+    'При этом подача без согласия не допускается.',
+    'При повторной подаче потребуется письменное согласие.',
+    'Для заочной формы срок применяется только при повторной подаче.',
+])
+def test_summary_does_not_extract_first_sentence_without_later_qualification(qualifier):
+    from documents_bot.ai.rag import _summary_candidates
+
+    first = '6.2 Заявление рассматривают в течение десяти дней.'
+    excerpt = '6.1 Общий порядок действует с начала семестра. ' + first
+    fragment = excerpt + ' ' + qualifier + ' ' + 'Подробный перечень документов ' * 10 + 'изложен далее.'
+    source = SearchResult('one.pdf', 'Правила', excerpt, 11, None, fragment=fragment)
+    assert all(first[4:] not in text for _, text in _summary_candidates([source]))
 
 
 def test_summary_recovers_complete_opening_block_before_numbered_clause():

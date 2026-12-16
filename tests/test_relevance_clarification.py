@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 from aiogram import Bot
-from aiogram.methods import SendMessage
+from aiogram.methods import EditMessageReplyMarkup, SendMessage
 from aiogram.types import Update
 from docx import Document as WordDocument
 
@@ -21,49 +21,179 @@ from documents_bot.telegram.handlers import create_dispatcher
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_education_clarification_is_isolated_by_chat_and_resumes_question():
-    class Service:
-        def __init__(self):
-            self.questions = []
+class ClarificationHarness:
+    def __init__(self):
+        self.questions = []
+        self.sent = []
+        self.dispatcher = create_dispatcher(self)
+        self.bot = Bot('123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi')
+        self.bot.session.make_request = AsyncMock(side_effect=self.request)
+        self.number = 0
 
-        def search(self, question):
-            self.questions.append(question)
-            return [SearchResult('practice', 'Практика СПО', 'Правило практики.', 1, None,
-                                 education_scope=('СПО',))]
+    def search(self, question):
+        self.questions.append(question)
+        return [SearchResult('practice', 'Практика СПО', 'Правило практики.', 1, None,
+                             education_scope=('СПО',))]
 
+    async def request(self, bot, method, **kwargs):
+        if isinstance(method, SendMessage):
+            self.number += 1
+            message = {'message_id': 1000 + self.number, 'date': 1700000000,
+                       'chat': {'id': method.chat_id, 'type': 'private'},
+                       'from': {'id': 123456, 'is_bot': True, 'first_name': 'Bot'},
+                       'text': method.text}
+            self.sent.append((method, message))
+            from aiogram.types import Message
+            return Message.model_validate(message).as_(bot)
+        return True
+
+    async def send(self, text, chat=100, user=42, reply=None):
+        self.number += 1
+        message = {'message_id': self.number, 'date': 1700000000,
+                   'chat': {'id': chat, 'type': 'private'},
+                   'from': {'id': user, 'is_bot': False, 'first_name': 'Student'}, 'text': text}
+        if reply is not None:
+            message['reply_to_message'] = reply
+        await self.dispatcher.feed_update(self.bot, Update.model_validate(
+            {'update_id': self.number, 'message': message}))
+
+    def prompt(self):
+        for method, message in reversed(self.sent):
+            markup = method.reply_markup
+            if markup is not None and hasattr(markup, 'inline_keyboard'):
+                buttons = {button.text: button.callback_data for row in markup.inline_keyboard for button in row}
+                if 'ВО' in buttons or 'По практике' in buttons:
+                    return message, buttons
+        raise AssertionError('Нет сообщения с кнопками уточнения')
+
+    async def choose(self, prompt, data, chat=None, user=42):
+        self.number += 1
+        message = dict(prompt)
+        if chat is not None:
+            message['chat'] = {'id': chat, 'type': 'private'}
+        update = Update.model_validate({'update_id': self.number, 'callback_query': {
+            'id': str(self.number), 'from': {'id': user, 'is_bot': False, 'first_name': 'Student'},
+            'chat_instance': 'test', 'message': message, 'data': data}})
+        await self.dispatcher.feed_update(self.bot, update)
+
+
+def test_inline_clarification_choices_chain_and_no_model():
     async def exercise():
-        service = Service()
-        dispatcher = create_dispatcher(service)
-        bot = Bot('123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi')
-        bot.session.make_request = AsyncMock(return_value=True)
-
-        async def send(number, chat, text):
-            update = Update.model_validate({'update_id': number, 'message': {
-                'message_id': number, 'date': 1700000000, 'chat': {'id': chat, 'type': 'private'},
-                'from': {'id': 42, 'is_bot': False, 'first_name': 'Student'}, 'text': text}})
-            await dispatcher.feed_update(bot, update)
-
+        h = ClarificationHarness()
         try:
-            await send(1, 100, 'Как оформить отчёт по практике?')
-            messages = [call.args[1].text for call in bot.session.make_request.call_args_list
-                        if isinstance(call.args[1], SendMessage)]
-            assert any('ВО или СПО' in message for message in messages)
-            await send(2, 200, 'СПО')
-            assert service.questions[-1] == 'СПО'
-            await send(3, 100, 'СПО')
-            assert service.questions[-1] == 'Как оформить отчёт по практике? СПО'
-            await send(4, 100, 'Как оформить отчёт?')
-            messages = [call.args[1].text for call in bot.session.make_request.call_args_list
-                        if isinstance(call.args[1], SendMessage)]
-            assert any('каком отчёте' in message for message in messages)
-            await send(5, 100, 'лабораторная работа')
-            assert service.questions[-1] == 'Как оформить отчёт? лабораторная работа'
-            await send(6, 100, 'Как оформить отчёт по практике?')
-            await send(7, 100, 'Что написано в СТО 004?')
-            assert service.questions[-1] == 'Что написано в СТО 004?'
+            for level in ('ВО', 'СПО'):
+                await h.send('Как оформить отчёт по практике?')
+                prompt, buttons = h.prompt()
+                assert set(buttons) == {'ВО', 'СПО'}
+                await h.choose(prompt, buttons[level])
+                assert h.questions[-1] == f'Как оформить отчёт по практике? {level}'
+            await h.send('Как оформить отчёт?')
+            prompt, buttons = h.prompt()
+            assert {'По практике', 'По лабораторной работе'} <= set(buttons)
+            await h.choose(prompt, buttons['По лабораторной работе'])
+            assert 'лаборатор' in h.questions[-1].lower()
+            await h.send('Как оформить отчёт?')
+            prompt, buttons = h.prompt()
+            await h.choose(prompt, buttons['По практике'])
+            prompt, buttons = h.prompt()
+            assert set(buttons) == {'ВО', 'СПО'}
+            await h.choose(prompt, buttons['ВО'])
+            assert 'практик' in h.questions[-1].lower() and 'ВО' in h.questions[-1]
         finally:
-            await bot.session.close()
+            await h.bot.session.close()
+    asyncio.run(exercise())
 
+
+def test_inline_clarification_isolation_double_click_and_text():
+    async def exercise():
+        h = ClarificationHarness()
+        try:
+            await h.send('Как оформить отчёт по практике?')
+            prompt, buttons = h.prompt()
+            count = len(h.questions)
+            await h.choose(prompt, buttons['СПО'], user=43)
+            await h.choose(prompt, buttons['СПО'], chat=200)
+            await h.choose({**prompt, 'message_id': prompt['message_id'] + 1}, buttons['СПО'])
+            await h.choose(prompt, buttons['СПО'] + 'fake')
+            assert len(h.questions) == count
+            await h.send('СПО', reply=prompt)
+            assert len(h.questions) == count
+            assert 'кноп' in h.sent[-1][0].text.lower()
+            await h.choose(prompt, buttons['СПО'])
+            assert len(h.questions) == count + 1
+            assert any(isinstance(call.args[1], EditMessageReplyMarkup)
+                       and call.args[1].message_id == prompt['message_id']
+                       for call in h.bot.session.make_request.call_args_list)
+            await h.choose(prompt, buttons['СПО'])
+            assert len(h.questions) == count + 1
+            await h.send('Как оформить отчёт по практике?')
+            old, old_buttons = h.prompt()
+            await h.send('Что написано в СТО 004?')
+            count = len(h.questions)
+            await h.choose(old, old_buttons['ВО'])
+            assert len(h.questions) == count
+        finally:
+            await h.bot.session.close()
+    asyncio.run(exercise())
+
+
+def test_inline_clarification_expires(monkeypatch):
+    import documents_bot.telegram.handlers as handlers
+    import types
+    original_time = handlers.time
+    now = [1000.0]
+    monkeypatch.setattr(handlers, 'time', types.SimpleNamespace(monotonic=lambda: now[0],
+                                                               perf_counter=original_time.perf_counter))
+    async def exercise():
+        h = ClarificationHarness()
+        try:
+            await h.send('Как оформить отчёт по практике?')
+            prompt, buttons = h.prompt()
+            count = len(h.questions)
+            now[0] += 301
+            await h.choose(prompt, buttons['ВО'])
+            assert len(h.questions) == count
+        finally:
+            await h.bot.session.close()
+    asyncio.run(exercise())
+
+
+def test_reformulation_after_no_results_is_independent():
+    async def exercise():
+        h = ClarificationHarness()
+        h.search = lambda question: h.questions.append(question) or []
+        try:
+            await h.send('Несуществующая тема')
+            await h.send('Другая формулировка')
+            assert h.questions == ['Несуществующая тема', 'Другая формулировка']
+        finally:
+            await h.bot.session.close()
+    asyncio.run(exercise())
+
+
+def test_slow_search_cannot_restore_obsolete_clarification():
+    import threading
+    async def exercise():
+        h = ClarificationHarness()
+        started, release = threading.Event(), threading.Event()
+        original = h.search
+        def slow(question):
+            if question == 'Как оформить отчёт по практике?':
+                started.set()
+                assert release.wait(5)
+            return original(question)
+        h.search = slow
+        try:
+            first = asyncio.create_task(h.send('Как оформить отчёт по практике?'))
+            assert await asyncio.to_thread(started.wait, 5)
+            await h.send('Что написано в СТО 004?')
+            release.set()
+            await first
+            assert not any(getattr(method.reply_markup, 'inline_keyboard', None)
+                           for method, _ in h.sent)
+        finally:
+            release.set()
+            await h.bot.session.close()
     asyncio.run(exercise())
 
 

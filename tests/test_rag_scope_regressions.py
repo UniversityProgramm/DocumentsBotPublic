@@ -12,6 +12,25 @@ from aiogram import Bot
 from aiogram.types import Update
 
 
+def test_storage_period_does_not_inherit_the_leave_application_procedure():
+    class SelectStorage:
+        def create_chat_completion(self, *, messages, **kwargs):
+            passages = json.loads(messages[1]['content'])['sources']
+            selected = next(passage['id'] for passage in passages if 'хранятся' in passage['excerpt'])
+            return {'choices': [{'message': {'content': json.dumps({'evidence': [selected]})}}]}
+
+    url = 'https://example.test/academic-leave.pdf'
+    procedure = SearchResult('leave.pdf', 'Положение об академическом отпуске',
+                             'Академический отпуск предоставляется на основании заявления.', 4, url)
+    retention = SearchResult('leave.pdf', procedure.title,
+                             'Протоколы хранятся у секретаря комиссии 5 лет.', 8, url)
+    answer = RAGAnswerer('unused', model_factory=lambda **kwargs: SelectStorage()).answer_with_sources(
+        'Сколько лет хранят протоколы комиссии по академическому отпуску?', [procedure, retention])
+    assert 'у секретаря комиссии 5 лет' in answer.text
+    assert [source.page for source in answer.sources] == [8]
+    assert answer.sources[0].download_url == url
+
+
 def test_partial_answer_warns_that_requested_confirmation_phone_is_not_in_quotes():
     class Model:
         def create_chat_completion(self, **kwargs):
@@ -47,7 +66,7 @@ def test_partial_phone_answer_in_telegram():
 
         bot.session.make_request = send
         try:
-            await dispatcher.feed_update(bot, Update.model_validate({'update_id': 1, 'message': {
+            await dispatcher.feed_update(bot, Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'},
                 'message_id': 1, 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'},
                 'text': 'За сколько рабочих дней подают заявку на пайку и по какому телефону её подтверждают?'}}))
         finally:

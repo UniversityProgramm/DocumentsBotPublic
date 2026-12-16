@@ -62,7 +62,7 @@ def test_explicit_comparison_preserves_distinct_sources_with_identical_text():
             return True
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1, 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': q}})
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1, 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': q}})
             await dispatcher.feed_update(bot, update)
         finally:
             await bot.session.close()

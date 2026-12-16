@@ -43,7 +43,7 @@ def test_telegram_comparison_preserves_both_numbering_rules(tmp_path):
         try:
             update = Update.model_validate({
                 'update_id': 1,
-                'message': {'message_id': 1, 'date': 1700000000,
+                'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1, 'date': 1700000000,
                             'chat': {'id': 123, 'type': 'private'},
                             'text': 'Где проставляют номер страницы на листах с рамкой и без рамки по СТО 006?'},
             })

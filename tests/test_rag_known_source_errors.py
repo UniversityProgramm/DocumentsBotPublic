@@ -109,3 +109,21 @@ def test_booking_answer_keeps_separately_requested_equipment():
         'За сколько дней надо застолбить место в учебной мастерской и на сколько выдают защитные очки?', sources)
     assert any('три рабочих дня' in source.excerpt for source in answer.sources)
     assert any('очки' in source.excerpt for source in answer.sources)
+
+
+def test_illustration_filter_retains_shared_condition_and_excludes_table_only():
+    from documents_bot.ai.rag import _grounded_passages, _remove_unrelated_passages
+
+    question = 'Как оформить название и пояснение к рисунку на нескольких листах?'
+    url = 'https://example.test/rules'
+    primary = SearchResult('rules.pdf', 'СТО 004',
+        '8.5.3 Если иллюстрация не умещается на одной странице, название помещают на первой, пояснения на любой',
+        20, url, continuation=Chunk('rules.pdf', 'странице; под каждой частью пишут «Рисунок, лист».', 21))
+    shared = SearchResult('rules.pdf', 'СТО 004',
+        'Рисунки и таблицы должны иметь сквозную нумерацию.', 21, url)
+    table = SearchResult('rules.pdf', 'СТО 004',
+        'Пример оформления таблицы приведен на рисунке 1.', 21, url,
+        fragment='Под каждой частью рисунка пишут обозначение. Пример оформления таблицы приведен на рисунке 1.')
+    answer = _remove_unrelated_passages(question, _grounded_passages([primary, shared, table]))
+    assert shared in answer.sources
+    assert table not in answer.sources

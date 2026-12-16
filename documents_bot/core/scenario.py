@@ -14,6 +14,31 @@ from ..ai.rag import GroundedAnswer
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class ClarificationOption:
+    id: str
+    label: str
+    search_value: str
+
+
+@dataclass(frozen=True)
+class Clarification:
+    question: str
+    options: tuple[ClarificationOption, ...]
+
+
+CLARIFICATIONS = {
+    'level': Clarification('Уточните уровень образования: ВО или СПО?', (
+        ClarificationOption('vo', 'ВО', 'ВО'),
+        ClarificationOption('spo', 'СПО', 'СПО'),
+    )),
+    'report': Clarification('Уточните, о каком отчёте идёт речь?', (
+        ClarificationOption('practice', 'По практике', 'по практике'),
+        ClarificationOption('laboratory', 'По лабораторной работе', 'по лабораторной работе'),
+    )),
+}
+
+
 def clarification_kind(question, results):
     normalized = normalize(question)
     needs_report_type = bool(results and re.fullmatch(

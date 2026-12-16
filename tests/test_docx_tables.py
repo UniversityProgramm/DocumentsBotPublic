@@ -312,7 +312,7 @@ def test_equal_rows_keep_distinct_structured_headers_in_model_and_answer(tmp_pat
             return True
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1, 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'Орбита'}})
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1, 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'Орбита'}})
             await dispatcher.feed_update(bot, update)
         finally:
             await bot.session.close()

@@ -67,7 +67,7 @@ async def send(service, question):
     bot = Bot('123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi')
     bot.session.make_request = AsyncMock(return_value=True)
     try:
-        update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1, 'date': 1700000000,
+        update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1, 'date': 1700000000,
             'chat': {'id': 123, 'type': 'private'}, 'text': question}})
         await dispatcher.feed_update(bot, update)
         messages = [c.args[1].text for c in bot.session.make_request.call_args_list

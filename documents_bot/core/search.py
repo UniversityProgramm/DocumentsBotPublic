@@ -3,6 +3,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter
+from functools import lru_cache
 from threading import Lock
 
 import snowballstemmer
@@ -16,11 +17,77 @@ QUESTION_WORDS = frozenset(
     'взять мне мой можно надо нужно нужен нужна сколько кто когда чем если хочу уже вообще писать ставить'
     ' делать найду найти скачать подскажите скажите пожалуйста страница странице'.split()
 )
+RELEVANCE_FILLERS = frozenset(
+    'брать весь вообще вопрос другой именно иметь интересовать каковой который какой может '
+    'например наш после себя свой сначала самый сколько такой требоваться узнать '
+    'будет будут был мог могла могли его ее кого тогда тем это чтобы искать назвать назовите'.split()
+)
+RELEVANCE_GENERIC = frozenset(
+    'год день документ информация курсовой материал писать работа раздел сделать сказать студент '
+    'университет учебный учиться человек время обращение учеба'.split()
+)
+ACADEMIC_LEAVE_TERMS = ('академический', 'отпуск')
+ACADEMIC_LEAVE_SHORT = re.compile(r'^академ(?:отпуск)?(?:а|е|ом|у|ы|ов|ах|ами)?$')
+CONTENTS_HEADING = re.compile(r'^\s*(?:содержание|оглавление)[ \t]*\n', re.IGNORECASE)
+CONTENTS_ENTRY = re.compile(r'(?:\.\s*){4,}\d+\b')
+RELEVANCE_SCOPE = re.compile(
+    r'\b(?:по\s+|для\s+(?:(?:получени|оформлени|выдач)\w*\s+)?)([а-я][^.!?;,]*)',
+)
+RELEVANCE_WORD_FAMILIES = (
+    (('включа', 'включен', 'включи', 'содерж'), 'состав'),
+    (('нумер',), 'нумерация'),
+    (('сносок', 'сноск'), 'сноска'),
+    (('брониров', 'резервир', 'зарезервир'), 'бронирование'),
+    (('превыш', 'превыс'), 'превышение'),
+    (('восстанов',), 'восстановление'),
+    (('выполня', 'выполнен'), 'выполнение'),
+    (('голосован', 'голосу', 'проголос'), 'голосование'),
+    (('дистанцион', 'онлайн'), 'дистанционно'),
+    (('контрол', 'следи'), 'контроль'),
+    (('свободн', 'вакантн'), 'вакантный'),
+    (('принят', 'принима'), 'принятие'),
+    (('провер', 'оценив', 'оценит', 'оценк'), 'проверка'),
+    (('предмет', 'дисциплин'), 'дисциплина'),
+    (('перечен', 'перечн', 'список', 'списк'), 'перечень'),
+)
+RELEVANCE_PHRASES = {
+    'сессия': ('промежуточная', 'аттестация'),
+    'фио': ('фамилия', 'имя', 'отчество'),
+}
 STANDARD_NUMBER = re.compile(r'\bсто\s*(?:№\s*)?(\d{3})(?:\s*[-‐‑‒–—−]\s*(\d{4}))?\b', re.IGNORECASE)
 STANDARD_CHOICE = re.compile(r'\s*(?:или|и|,)\s*(?:сто\s*(?:№\s*)?)?(\d{3})(?:\s*[-‐‑‒–—−]\s*(\d{4}))?\b', re.IGNORECASE)
-PAGE_HEADER = re.compile(r'^\s*фгбоу\s+во\b.{0,440}?\bлист\s+\d+\s+всего листов\s+\d+\b',
-                         re.DOTALL | re.IGNORECASE)
+PAGE_HEADER = re.compile(
+    r'^\s*фгбоу\s+во\b(?:.{0,440}?\bлист\s+\d+\s+всего листов\s+\d+\b'
+    r'|\s+положение\s+лист\s*\d+\b.{0,200}?\bвсего листов\s+\d+\b'
+    r'.{0,110}?(?=\b\d{1,2}\.\d{1,2}\s+[а-яё]))',
+    re.DOTALL | re.IGNORECASE,
+)
 CLAUSE_NUMBER = re.compile(r'(?<![\w.])\d{1,2}(?:\.\d{1,2})+(?![.\d])\s+(?=[А-ЯЁ])')
+RULE_BOUNDARY = re.compile(
+    r'[.!?;]\s+(?=[А-ЯЁ])|(?<![\w.])\d{1,2}(?:\.\d{1,2})+\.?\s+(?=(?:[—–-]\s*)?[А-ЯЁ])'
+)
+DURATION_QUESTION = re.compile(
+    r'\b(?:в\s+како\w*\s+срок|как\s+долго|(?:за|через)\s+сколько|'
+    r'сколько\s+(?:времен\w*|ждат\w*|(?:\w+\s+)?(?:дн\w*|лет|год\w*|недел\w*|месяц\w*)))\b'
+)
+NUMBERED_DURATION = re.compile(
+    r'\b(?:\d+|одн\w*|два|две|двух|три|трех|четыр\w*|пят\w*|шест\w*|сем\w*|восем\w*|'
+    r'девят\w*|десят\w*)\s+(?:(?:рабоч\w*|учебн\w*|календарн\w*)\s+)?'
+    r'(?:день|дн\w*|лет|год\w*|недел\w*|месяц\w*|час\w*)\b'
+    r'|\b(?:дневн\w*|недельн\w*|месячн\w*)\s+срок\w*\b'
+)
+EMAIL_REQUEST = re.compile(
+    r'\b(?:адрес|како\w*\s+адрес\w*|како\w*|назови\w*|подскажи\w*|дайте|пришлите|где\s+найти)\s+'
+    r'(?:email|e-mail|имейл\w*|электронн\w*\s+почт\w*)\b'
+)
+LINK_REQUEST = re.compile(r'\bссылк\w*\s+(?:на|для)\s+\w+')
+EMAIL_ADDRESS = re.compile(r'(?<![\w.@+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b')
+WEB_ADDRESS = re.compile(r'\b(?:https?://|www\.)\S+', re.IGNORECASE)
+EDUCATION_NEGATION = re.compile(
+    r'\bне\s+(?:(?:в|по|для)\s+)?(?:программ\w*\s+)?'
+    r'(?:колледж\w*|вуз\w*|спо|во(?=\s*[?!.]*\s*$)|(?:высш\w*|средн\w*\s+профессиональн\w*)\s+образовани\w*)\b',
+    re.IGNORECASE,
+)
 CONTEXT_MATCHES = 5
 CONTEXT_LIMIT = 17
 
@@ -55,7 +122,11 @@ def source_education_levels(text: str) -> set[str]:
 
 
 def document_education_levels(doc: Document) -> set[str]:
-    declared = source_education_levels(' '.join((doc.title, *doc.aliases)))
+    declared = source_education_levels(doc.title)
+    for alias in doc.aliases:
+        # A colloquial search alias can mention the origin or destination of
+        # a procedure. Require an educational program label in aliases.
+        declared.update(source_education_levels(re.sub(r'\b(?:колледж|вуз)\w*', '', alias, flags=re.IGNORECASE)))
     if declared or not doc.chunks:
         return declared
     # Only the opening identification can supply a missing scope. Later
@@ -115,7 +186,7 @@ def practice_order_question(words: list[str]) -> bool:
 
 # One definition is shared by retrieval and answer verification.
 PRACTICE_PAGE_LIMIT = (r'^(?!.*\bнумерац)(?=.*\bпрактик)(?=.*\b(?:дневник|отчет))'
-                       r'(?=.*\b(?:максим|предел|лимит|количеств|объем|ограничен))'
+                       r'(?=.*\b(?:максим|предел|лимит|количеств|объем|ограничен|допуска))'
                        r'(?=.*\b(?:страниц|лист|объем))')
 PRACTICE_LIMIT_RULE = re.compile(
     r'(?:\bстраниц\w*[^.!?;]{0,120}\bданным стандартом не устанавливается|'
@@ -163,6 +234,184 @@ def expand_query(words: list[str]) -> list[str]:
             and any(word.startswith(('лист', 'бумаг', 'страниц', 'работ', 'документ')) for word in words)):
         expanded.append('двухсторонняя')
     return list(dict.fromkeys(expanded))
+
+
+@lru_cache(maxsize=16384)
+def _relevance_stem(word: str) -> str:
+    # A complete stem is stricter than the prefix used for broad retrieval.
+    for prefixes, representative in RELEVANCE_WORD_FAMILIES:
+        if word.startswith(prefixes):
+            word = representative
+            break
+    return snowballstemmer.stemmer('russian').stemWord(word)
+
+
+def _relevance_stems(words) -> set[str]:
+    return {_relevance_stem(word) for word in words}
+
+
+def _academic_terms(words: list[str]) -> list[str]:
+    if not any(ACADEMIC_LEAVE_SHORT.fullmatch(word) for word in words):
+        return []
+    expanded = list(ACADEMIC_LEAVE_TERMS)
+    if 'сколько' in words and 'раз' in words:
+        expanded.append('количество')
+    return expanded
+
+
+def _contents_only(text: str) -> bool:
+    return bool(CONTENTS_HEADING.match(text) or len(CONTENTS_ENTRY.findall(text)) >= 2)
+
+
+class _DocumentRelevance:
+    def __init__(self, query: str, words: list[str], academic: list[str]):
+        if (positive_query := EDUCATION_NEGATION.sub('', query)) != query:
+            words = tokens(positive_query)
+        normalized = normalize(positive_query)
+        self.levels = education_levels(positive_query)
+        self.duration = bool(DURATION_QUESTION.search(normalized))
+        self.when = bool(re.search(r'\bкогда\b(?!\s+(?:возможн|допуска|разреш)\w*)', normalized))
+        self.contact = None
+        if EMAIL_REQUEST.search(normalized):
+            self.contact = EMAIL_ADDRESS
+        elif LINK_REQUEST.search(normalized) and re.search(r'\b(?:где|дайте|пришлите|найти|получить|взять)\b', normalized):
+            self.contact = WEB_ADDRESS
+        without_fillers = _relevance_stems(QUESTION_WORDS | RELEVANCE_FILLERS)
+        if self.duration:
+            without_fillers.update(_relevance_stems(('долго', 'время', 'времени', 'ждать')))
+        if self.contact:
+            without_fillers.update(_relevance_stems(('дайте', 'пришлите', 'получить')))
+        if self.contact is EMAIL_ADDRESS:
+            without_fillers.update(_relevance_stems(('адрес', 'электронный', 'почта', 'email', 'e', 'mail', 'имейл')))
+        elif self.contact is WEB_ADDRESS:
+            without_fillers.add(_relevance_stem('ссылка'))
+        concepts = _relevance_stems(words) - without_fillers
+        # A multiword expansion is one concept. It may add candidates but
+        # cannot manufacture extra evidence towards the acceptance cutoff.
+        self.alternatives = {stem: {stem} for stem in concepts}
+        self.academic = set()
+        if academic:
+            self.academic = _relevance_stems(ACADEMIC_LEAVE_TERMS)
+            for word in words:
+                if ACADEMIC_LEAVE_SHORT.fullmatch(word):
+                    self.alternatives[_relevance_stem(word)].update(self.academic)
+            if 'количество' in academic:
+                self.alternatives[_relevance_stem('раз')].add(_relevance_stem('количество'))
+        self.level_aliases = {
+            _relevance_stem(word): 'СПО' if word.startswith(('колледж', 'спо')) else 'ВО'
+            for word in words if word.startswith(('колледж', 'вуз')) or word in {'спо', 'во'}
+        }
+        generic = _relevance_stems(RELEVANCE_GENERIC)
+        self.specific = concepts - generic
+        self.phrase_stems = {stem: _relevance_stems(phrase) for word, phrase in RELEVANCE_PHRASES.items()
+                             if (stem := _relevance_stem(word)) in concepts}
+        self.needed_specific = min(3, len(self.specific))
+        self.weights = {stem: 1.0 if stem in self.specific else 0.35 for stem in concepts}
+        self.total = sum(self.weights.values())
+        # Preserve simple keyword lookups, including aliases and markers.
+        # Questions have to supply evidence for both topic and restriction.
+        self.check_required = bool(
+            self.contact or '?' in query or len(concepts) > 2
+            or re.match(r'^\s*(?:кто|что|как|где|куда|когда|сколько|зачем|почему|можно)\b', normalized)
+            or set(words) & {'когда', 'сколько', 'можно', 'нужно', 'кто', 'чем'}
+        )
+        self.minimum = min(2, len(concepts))
+        self.scopes = [
+            terms for match in RELEVANCE_SCOPE.finditer(normalized)
+            if (terms := _relevance_stems(tokens(match[1])) & self.specific)
+        ]
+
+    def _matching(self, stems: set[str]) -> set[str]:
+        stems = stems | {stem for stem, phrase in self.phrase_stems.items() if phrase <= stems}
+        matches = set()
+        for key, alternatives in self.alternatives.items():
+            if key in stems or (alternatives - self.academic) & stems:
+                matches.add(key)
+            elif alternatives & self.academic and self.academic <= stems:
+                matches.add(key)
+        return matches
+
+    def expanded_prefixes(self, words) -> set[str]:
+        prefixes = {_relevance_stem(word) for word in words}
+        for phrase in self.phrase_stems.values():
+            prefixes.update(phrase)
+        return {prefix for prefix in prefixes if re.fullmatch('[а-я]{4,}', prefix)}
+
+    def body_matches(self, text: str) -> set[str]:
+        hits = self._matching(_relevance_stems(tokens(text)))
+        if self.level_aliases:
+            levels = source_education_levels(text)
+            hits.update(stem for stem, level in self.level_aliases.items() if level in levels)
+        return hits
+
+    def _weight(self, matches) -> float:
+        return sum(self.weights[stem] for stem in sorted(matches))
+
+    def _unit_priority(self, unit, hits, title_hits):
+        details = hits - title_hits
+        markers = (self.duration or self.when) and NUMBERED_DURATION.search(normalize(unit))
+        # A duration near the requested subject is more informative than a
+        # deadline elsewhere on the page, or a reference to the word “срок”.
+        duration = self._weight(details) if markers else 0
+        unit_levels = source_education_levels(unit) if duration and self.levels else set()
+        if unit_levels and unit_levels.isdisjoint(self.levels):
+            duration = 0
+        return duration, self._weight(details), self._weight(hits)
+
+    def supporting_rows(self, rows, documents, indexed_chunk) -> dict:
+        if not self.check_required or not self.alternatives:
+            return {}
+        metadata = {}
+        priorities = {}
+        supported = {}
+        for rowid, doc_id, page, text in rows:
+            if doc_id not in documents:
+                continue
+            if doc_id not in metadata:
+                doc = documents[doc_id]
+                metadata[doc_id] = self._matching(_relevance_stems(tokens(' '.join((doc.title, *doc.aliases)))))
+            # Only Word rows can carry indexed table headings.
+            chunk = indexed_chunk(documents, doc_id, page, text, rowid) if page is None else None
+            body = PAGE_HEADER.sub('', text, count=1) if page is not None else text
+            if page is not None and _contents_only(body):
+                continue
+            if chunk:
+                body = ' '.join((*chunk.table_headers, body))
+            units = RULE_BOUNDARY.split(body)
+            if self.contact:
+                units = [unit for unit in units if self.contact.search(unit)]
+                if not units:
+                    continue
+                body = ' '.join(units)
+            hits = self.body_matches(body)
+            title_hits = metadata[doc_id]
+            combined = hits | title_hits
+            weight = self._weight(combined)
+            keyword_match = len(self.alternatives) == 1 and self.specific and combined
+            if not keyword_match and not (
+                hits and len(combined) >= self.minimum and len(combined & self.specific) >= self.needed_specific
+                and weight >= 0.55 * self.total and all(scope & combined for scope in self.scopes)
+            ):
+                continue
+            # Use title and aliases to establish the topic. Prefer pages that
+            # supply the remaining requested details in their own text.
+            details = hits - title_hits
+            local = max((self._unit_priority(unit, self.body_matches(unit), title_hits)
+                         for unit in units), default=(0, 0, 0))
+            priority = (*local, self._weight(details),
+                        sum(bool(scope & details) for scope in self.scopes), self._weight(hits))
+            if doc_id not in priorities or priority > priorities[doc_id]:
+                priorities[doc_id] = priority
+                supported[doc_id] = (rowid, page, text)
+        return supported
+
+    def matches_table_label(self, chunk: Chunk) -> bool:
+        # A table row can answer a question about its label with numbers
+        # alone. Keep the existing table selector and its conflict checks.
+        return any(
+            (label := _relevance_stems(tokens(cell))) and label <= self.specific
+            for cell in chunk.table_cells if not any(char.isdigit() for char in cell)
+        )
 
 
 def excerpt(text: str, words: list[str], limit: int = 280) -> str:
@@ -344,7 +593,7 @@ class SearchService:
         if standards and not scoped:
             return []
         query_words = re.findall(r'[^\W_]+', normalized_query)
-        levels = education_levels(query)
+        levels = education_levels(EDUCATION_NEGATION.sub('', query))
         form_followup = bool(with_context and re.search(
             r'(?:[.?!]\s*|\bи\s+)(?:что|кто|как|куда|когда|сколько|каки\w*)\b', normalized_query))
         form_results = []
@@ -407,17 +656,29 @@ class SearchService:
                     return forms
                 form_results = forms
         phrases = _entity_phrases(query, self.entity_extractor)
-        if with_context:
+        academic = _academic_terms(words)
+        # These queries already have a scope-aware route that retrieves the
+        # specific practice rule or recognised form, including follow-ups.
+        has_special_route = (form_results or (with_context and (
+            _practice_page_limit(words) or (levels and practice_order_question(words))
+        )))
+        relevance = _DocumentRelevance(query, words, academic) if not scoped and not has_special_route else None
+        if relevance and not relevance.check_required:
+            relevance = None
+        if with_context and not (relevance and relevance.contact):
             return form_results + self._retrieve(words, phrases, documents, scoped,
-                                                 {code for code, _ in standards}, levels)
+                                                 {code for code, _ in standards}, levels,
+                                                 relevance, academic)
         # Only word tokens enter the expression; MATCH is always parameterized.
         scoped_terms = [term for term in words if term != 'сто'
                         and term not in {part for pair in standards for part in pair}]
         # With multiple explicit standards, match the topic in their text;
         # metadata-only hits otherwise select arbitrary pages of each PDF.
-        terms = scoped_terms if len(scoped) > 1 and scoped_terms else words
+        terms = scoped_terms if len(scoped) > 1 and scoped_terms else list(dict.fromkeys(words + academic))
         stemmer = snowballstemmer.stemmer('russian')
         prefixes = {stemmer.stemWord(term) for term in terms if re.fullmatch('[а-я]{4,}', term)}
+        if relevance:
+            prefixes.update(relevance.expanded_prefixes(terms))
         # Form titles often occur both in references and on the actual form.
         # Keep the more precise exact-word ranking for these requests.
         if FORM_WORDS.intersection(query_words):
@@ -429,14 +690,14 @@ class SearchService:
             (expression,),
         )
         rows = list(rows)
+        supporting = relevance.supporting_rows(rows, documents, self._chunk) if relevance else {}
+        supported = supporting.keys() if relevance else documents.keys()
         query_stems = set(stemmer.stemWords([word for word in terms if word not in QUESTION_WORDS]))
-        def document_score(row):
-            doc = documents.get(row[1])
-            if doc is None:
-                return 0
-            title_stems = set(stemmer.stemWords(tokens(' '.join((doc.title, *doc.aliases)))))
-            return len(query_stems & title_stems)
-        rows.sort(key=document_score, reverse=True)
+        document_scores = {
+            doc_id: len(query_stems & set(stemmer.stemWords(tokens(' '.join((doc.title, *doc.aliases))))))
+            for doc_id, doc in documents.items() if doc_id in supported
+        }
+        rows.sort(key=lambda row: document_scores.get(row[1], 0), reverse=True)
         results = []
         seen = set()
         for rowid, document_id, page, text in rows:
@@ -446,11 +707,15 @@ class SearchService:
             if doc is None:
                 logger.warning('Индекс ссылается на отсутствующий документ')
                 continue
+            if document_id not in supported:
+                continue
             if scoped and doc.id not in scoped:
                 continue
             declared_levels = document_education_levels(doc)
             if levels and declared_levels and declared_levels.isdisjoint(levels):
                 continue
+            if relevance:
+                rowid, page, text = supporting[document_id]
             chunk = self._chunk(documents, doc.id, page, text, rowid)
             results.append(SearchResult(doc.id, doc.title, excerpt(text, words), page, doc.download_url, fragment=text,
                                         table_headers=chunk.table_headers if chunk else (),
@@ -464,8 +729,8 @@ class SearchService:
                 break
         return results
 
-    def _retrieve(self, words, phrases, documents, scoped, codes, levels):
-        keywords = expand_query([word for word in words if word not in QUESTION_WORDS])
+    def _retrieve(self, words, phrases, documents, scoped, codes, levels, relevance, academic):
+        keywords = expand_query([word for word in words if word not in QUESTION_WORDS] + academic)
         # Find standards that express page limits as the volume of practice
         # reporting, without boosting those general words in passage ranking.
         if _practice_page_limit(words):
@@ -481,7 +746,10 @@ class SearchService:
         prefixes = {word: stemmer.stemWord(word) for word in keywords if re.fullmatch('[а-я]{4,}', word)}
         prefixes = {word: stem for word, stem in prefixes.items() if len(stem) >= 4}
         clauses = ['"' + term + '"' for term in keywords + phrases]
-        clauses.extend(f'"{prefix}"*' for prefix in sorted(set(prefixes.values())))
+        expanded_prefixes = set(prefixes.values())
+        if relevance:
+            expanded_prefixes.update(relevance.expanded_prefixes(keywords))
+        clauses.extend(f'"{prefix}"*' for prefix in sorted(expanded_prefixes))
         if scoped:
             clauses.extend(f'{{title aliases}}:"{code}"' for code in sorted(codes))
         parameters = [' OR '.join(clauses)]
@@ -497,11 +765,22 @@ class SearchService:
         if excluded:
             scope_filter += f' AND document_id NOT IN ({", ".join("?" for _ in excluded)})'
             parameters.extend(sorted(excluded))
-        rows = self.connection.execute(
+        rows = list(self.connection.execute(
             'SELECT rowid, document_id, page, original FROM chunks WHERE chunks MATCH ? '
             f'{scope_filter} ORDER BY bm25(chunks, 2.0, 2.0, 1.0), rowid',
             parameters,
-        )
+        ))
+        if relevance and any(
+            chunk.table_cells and relevance.matches_table_label(chunk)
+            for doc in documents.values() if doc.id not in excluded
+            for chunk in doc.chunks
+        ):
+            relevance = None
+        supporting = relevance.supporting_rows(rows, documents, self._chunk) if relevance else {}
+        supported = supporting.keys() if relevance else documents.keys()
+        if not supported:
+            return []
+        rows = [row for row in rows if row[1] in supported]
         candidates = []
         frequency = Counter()
         matching_documents = {}
@@ -557,7 +836,6 @@ class SearchService:
         def rank(item):
             position, (doc_id, _, _, matching, _) = item
             coverage = sum(1 / (1 + frequency[word]) ** 0.5 for word in matching)
-            metadata = document_words[doc_id]
             return (coverage + 0.18 / (1 + position / 10) + 0.3 * len(metadata_stems[doc_id] & query_stems)
                     + 0.6 * bool(levels.intersection(document_levels.get(doc_id, ()))))
 
@@ -568,13 +846,13 @@ class SearchService:
             f'{scope_filter} ORDER BY bm25(chunks, 5.0, 4.0, 1.0), rowid',
             [original_match, *parameters[1:]],
         )
-        exact = diverse_window(exact, 20, 4)
+        exact = diverse_window((row for row in exact if row[1] in supported), 20, 4)
         results = []
         seen = set()
 
         def append(doc_id, page, text, rowid=None):
             key = (doc_id, rowid) if rowid is not None else (doc_id, page, text)
-            if (doc_id in content_docs
+            if doc_id not in supported or (doc_id in content_docs
                     and not set(topic_words).intersection(tokens(PAGE_HEADER.sub('', text)))):
                 return
             if key not in seen:
@@ -630,10 +908,19 @@ class SearchService:
                 first_by_document.setdefault(doc_id, (page, text, rowid))
             for doc_id, (page, text, rowid) in list(first_by_document.items())[:CONTEXT_MATCHES]:
                 append(doc_id, page, text, rowid)
+        if relevance and ranked and not results:
+            doc_id = ranked[0][1][0]
+            rowid, page, text = supporting[doc_id]
+            append(doc_id, page, text, rowid)
         for _, (doc_id, page, text, _, rowid) in ranked:
             if len(results) >= CONTEXT_MATCHES:
                 break
             append(doc_id, page, text, rowid)
+        if relevance:
+            selected = list(dict.fromkeys(source.id for source in results[:CONTEXT_MATCHES]))
+            for doc_id in selected[:2]:
+                rowid, page, text = supporting[doc_id]
+                append(doc_id, page, text, rowid)
         # A long, multi-part question can rank unrelated matches above both
         # footnote rules. Give each requested property a chance to enter context.
         if (any(word.startswith(('сноск', 'сносок')) for word in words)

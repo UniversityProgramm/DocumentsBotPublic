@@ -44,7 +44,7 @@ def test_illustration_message_keeps_both_pages_without_unrelated_table():
         bot.session.make_request = send
         try:
             question = 'Как оформить название и пояснение к рисунку на нескольких листах и что писать под частями?'
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': question}})
             await dispatcher.feed_update(bot, update)
         finally:

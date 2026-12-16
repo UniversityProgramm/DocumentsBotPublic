@@ -169,7 +169,7 @@ def test_telegram_distinguishes_invalid_model_response_from_empty_selection():
         bot.session.make_request = AsyncMock(return_value=True)
         try:
             for i in (1, 2):
-                update = Update.model_validate({'update_id': i, 'message': {'message_id': i, 'date': 1700000000,
+                update = Update.model_validate({'update_id': i, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': i, 'date': 1700000000,
                     'chat': {'id': 123, 'type': 'private'}, 'text': 'записи'}})
                 await dispatcher.feed_update(bot, update)
             invalid, empty = [call.args[1].text for call in bot.session.make_request.call_args_list
@@ -246,7 +246,7 @@ def test_rag_refusal_displays_only_labeled_search_cards():
 
     async def exercise():
         pdf = Document('schedule.pdf', 'Расписание', (), 'https://example.org/schedule.pdf', (
-            Chunk('schedule.pdf', 'Выписку оценок для перевода заверяет декан.', 5),
+            Chunk('schedule.pdf', 'Выписку с баллами ЕГЭ для перевода заверяет декан.', 5),
         ))
 
         class Model:
@@ -260,13 +260,14 @@ def test_rag_refusal_displays_only_labeled_search_cards():
         try:
             update = Update.model_validate({
                 'update_id': 1,
-                'message': {'message_id': 1, 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'},
+                'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1, 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'},
                             'text': 'Как заказать выписку с баллами ЕГЭ для перевода?'},
             })
             await dispatcher.feed_update(bot, update)
             message = bot.session.make_request.call_args.args[1].text
             refusal, search = message.split('<b>Результаты поиска</b>')
             assert 'Недостаточно данных' in refusal
+            assert 'Уточните тему или название документа.' in refusal
             assert 'Страница: 5' in search and 'https://example.org/schedule.pdf' in search
             assert 'заверяет декан' not in message
         finally:
@@ -306,7 +307,7 @@ def test_long_search_results_are_sent_as_complete_source_cards(model_failure):
 
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'правило'}})
             await dispatcher.feed_update(bot, update)
             assert len(messages) >= 2
@@ -350,7 +351,7 @@ def test_long_grounded_answer_preserves_each_rule_with_source_metadata():
 
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'правило'}})
             await dispatcher.feed_update(bot, update)
             assert len(messages) >= 2
@@ -384,7 +385,7 @@ def test_single_oversized_source_sends_metadata_and_explains_omission():
 
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'правило'}})
             await dispatcher.feed_update(bot, update)
             assert any('Страница: 9' in text and 'https://example.org/one.pdf' in text for text in messages)
@@ -415,7 +416,7 @@ def test_oversized_title_and_link_are_reported_without_silent_url_truncation():
 
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'правило'}})
             await dispatcher.feed_update(bot, update)
             assert any('Страница: 9' in text for text in messages)
@@ -458,7 +459,7 @@ def test_long_grounded_table_answer_keeps_header_with_its_row():
 
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'срок'}})
             await dispatcher.feed_update(bot, update)
             message = next(text for text in messages if 'Студент — 12 дней' in text)
@@ -550,7 +551,7 @@ def test_search_shows_and_removes_waiting_message(mode, fail_answer):
                 'chat': {'id': 123, 'type': 'private'}, 'text': method.text}, context={'bot': bot})
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'вопрос'}})
             await dispatcher.feed_update(bot, update)
             assert events[0] == ('send', 'Ищу ответ в документах…')
@@ -594,7 +595,7 @@ def test_waiting_message_failure_does_not_hide_search_response(failure, mode):
                 'chat': {'id': 123, 'type': 'private'}, 'text': method.text}, context={'bot': bot})
         bot.session.make_request = send
         try:
-            update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1,
+            update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1,
                 'date': 1700000000, 'chat': {'id': 123, 'type': 'private'}, 'text': 'вопрос'}})
             await dispatcher.feed_update(bot, update)
             if failure == 'search':
@@ -1078,7 +1079,7 @@ def test_corrupt_docx_chunk_structure_does_not_break_pdf_response(tmp_path):
             bot = Bot('123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi')
             bot.session.make_request = AsyncMock(return_value=True)
             try:
-                update = Update.model_validate({'update_id': 1, 'message': {'message_id': 1, 'date': 1700000000,
+                update = Update.model_validate({'update_id': 1, 'message': {'from': {'id': 123, 'is_bot': False, 'first_name': 'Test'}, 'message_id': 1, 'date': 1700000000,
                     'chat': {'id': 123, 'type': 'private'}, 'text': 'pdfonlymarker'}})
                 await dispatcher.feed_update(bot, update)
                 messages = [call.args[1].text for call in bot.session.make_request.call_args_list

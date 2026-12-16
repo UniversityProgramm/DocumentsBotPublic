@@ -2,12 +2,13 @@ import asyncio
 import html
 import io
 import logging
+import secrets
 import time
 
 from ..logging_setup import elapsed_ms, event
 from ..core.models import SearchResult
 from ..core.storage import format_pdf_warning
-from ..core.scenario import clarification_kind, select_answer, select_documents, should_combine_clarification
+from ..core.scenario import clarification_kind, CLARIFICATIONS, select_answer, select_documents
 from ..ai.queue import RAGQueue
 from .uploads import MAX_UPLOAD_BYTES, UploadError, UploadResult
 
@@ -15,7 +16,8 @@ logger = logging.getLogger(__name__)
 START_MESSAGE = ('Здравствуйте! Напишите вопрос о документах университета. Например, '
                  '«Что должно быть в дневнике практики?»\n\n'
                  'Бот может дать неполный или неверный ответ. Сверяйте важные сведения с оригиналом документа')
-NOT_FOUND = 'Документы не найдены. Уточните тему или название документа.'
+CLARIFY_QUERY = 'Уточните тему или название документа.'
+NOT_FOUND = 'Документы не найдены. ' + CLARIFY_QUERY
 WAITING_MESSAGE = 'Ищу ответ в документах…'
 MESSAGE_LIMIT = 4096
 
@@ -148,6 +150,7 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
     mode_versions = {}
     selecting = set()
     pending_questions = {}
+    request_versions = {}
     labels = {'sources': 'Только источники', 'rag': 'Выдержки из документов',
               'rag_summary': 'Краткий ответ + выдержки'}
 
@@ -282,8 +285,9 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
             logger.warning('Документ импортирован, но подтверждение не отправлено')
             event(logger, 'import_confirmation', 'failed')
 
-    async def respond_to_search(message: Message, mode, question=None):
-        question = question or message.text
+    async def respond_to_search(message: Message, mode, question, *, key, version):
+        if request_versions.get(key) != version:
+            return
         use_rag = answerer is not None and mode in ('rag', 'rag_summary')
         search = search_service.retrieve if use_rag else search_service.search
         try:
@@ -293,21 +297,25 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
             await message.answer('Не удалось выполнить поиск из-за технического сбоя. Попробуйте позже.')
             return 'failed'
         clarification = clarification_kind(question, results)
-        needs_report_type = clarification == 'report'
-        needs_level = clarification == 'level'
-        if needs_report_type or needs_level:
-            prompt = ('Уточните, о каком отчёте идёт речь?' if needs_report_type
-                      else 'Уточните уровень образования: ВО или СПО?')
-            reply = await message.answer(prompt)
-            if message.from_user is not None:
-                pending_questions[(message.chat.id, message.from_user.id)] = (
-                    question, time.monotonic(), getattr(reply, 'message_id', None),
-                    'report' if needs_report_type else 'level')
+        if request_versions.get(key) != version:
+            return
+        if clarification:
+            spec = CLARIFICATIONS[clarification]
+            token = secrets.token_urlsafe(9)
+            rows = [(option.label, f'clarify:{token}:{option.id}') for option in spec.options]
+            reply = await message.answer(spec.question, reply_markup=keyboard(rows))
+            if request_versions.get(key) == version:
+                pending_questions[key] = (question, time.monotonic(), reply.message_id, token, spec)
+            else:
+                try:
+                    await reply.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    logger.warning('Не удалось убрать устаревшие кнопки уточнения')
             return
         documents = select_documents(results)
         response = format_results(documents)
         responses = [response] if _message_length(response) <= MESSAGE_LIMIT else _result_messages(documents)
-        if use_rag:
+        if use_rag and results:
             selected = await select_answer(question, results, mode, answerer, rag_queue)
             generated, sources, summary = selected.generated, selected.sources, selected.summary
             insufficient, failed, overloaded = selected.insufficient, selected.failed, selected.overloaded
@@ -323,6 +331,8 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
                 else:
                     responses.insert(0, notice)
             if generated:
+                if insufficient:
+                    generated = f'{generated}\n{CLARIFY_QUERY}'
                 cited = {(source.id, source.page): source for source in sources}
                 if insufficient or failed:
                     cards = '<b>Результаты поиска</b>\n\n' + format_results(documents, include_excerpt=False) if documents else ''
@@ -364,12 +374,12 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
                       and not (confirmed and sources and all(source.form_title for source in sources) and not failed)):
                     responses = _pack_messages(['Не удалось сформировать краткий ответ.', *responses])
         for response in responses:
+            if request_versions.get(key) != version:
+                return
             await message.answer(response, parse_mode='HTML', link_preview_options=LinkPreviewOptions(is_disabled=True))
 
     @dispatcher.message(F.text)
     async def search_message(message: Message):
-        from aiogram.exceptions import TelegramAPIError
-
         user = message.from_user
         if message.chat.type == 'private' and user is not None:
             requested = next((mode for mode in available_modes() if labels[mode] == message.text), None)
@@ -384,15 +394,51 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
             if needs_selection(message):
                 await show_selection(message)
                 return
+        if user is None:
+            return
+        key = (message.chat.id, user.id)
+        pending = pending_questions.get(key)
+        if (pending and time.monotonic() - pending[1] <= 300 and message.reply_to_message
+                and message.reply_to_message.message_id == pending[2]):
+            await message.answer('Выберите вариант с помощью кнопки под вопросом.')
+            return
+        pending_questions.pop(key, None)
+        version = request_versions.get(key, 0) + 1
+        request_versions[key] = version
         mode = mode_for(user)
         question = message.text
-        key = (message.chat.id, user.id) if user is not None else None
-        pending = pending_questions.pop(key, None) if key else None
-        if pending and time.monotonic() - pending[1] <= 300:
-            original, _, prompt_id, kind = pending
-            replied = message.reply_to_message is not None and message.reply_to_message.message_id == prompt_id
-            if should_combine_clarification(question, kind, replied):
-                question = original + ' ' + question
+        await run_search(message, mode, question, key, version)
+
+    @dispatcher.callback_query(F.data.startswith('clarify:'))
+    async def clarify(callback):
+        message = callback.message
+        if message is None or callback.from_user is None:
+            await callback.answer()
+            return
+        key = (message.chat.id, callback.from_user.id)
+        pending = pending_questions.get(key)
+        parts = callback.data.split(':')
+        option = None
+        if pending and len(parts) == 3 and parts[1] == pending[3]:
+            option = next((item for item in pending[4].options if item.id == parts[2]), None)
+        if (not pending or not option or message.message_id != pending[2]
+                or time.monotonic() - pending[1] > 300):
+            await callback.answer('Уточнение недействительно или устарело.')
+            return
+        pending_questions.pop(key, None)
+        version = request_versions.get(key, 0) + 1
+        request_versions[key] = version
+        question = pending[0] + ' ' + option.search_value
+        mode = mode_for(callback.from_user)
+        await callback.answer()
+        try:
+            await message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            logger.warning('Не удалось убрать кнопки уточнения')
+        await run_search(message, mode, question, key, version)
+
+    async def run_search(message, mode, question, key, version):
+        from aiogram.exceptions import TelegramAPIError
         waiting = None
         started = time.perf_counter()
         result = 'failed'
@@ -401,7 +447,7 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
                 waiting = await message.answer(WAITING_MESSAGE)
             except TelegramAPIError:
                 logger.warning('Не удалось отправить сообщение об ожидании')
-            result = await respond_to_search(message, mode, question) or 'ok'
+            result = await respond_to_search(message, mode, question, key=key, version=version) or 'ok'
         except asyncio.CancelledError:
             result = 'cancelled'
             raise
