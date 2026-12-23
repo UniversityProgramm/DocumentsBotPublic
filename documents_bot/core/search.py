@@ -4,6 +4,7 @@ import sqlite3
 import unicodedata
 from collections import Counter
 from functools import lru_cache
+from math import log1p
 from threading import Lock
 
 import snowballstemmer
@@ -63,6 +64,15 @@ PAGE_HEADER = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 CLAUSE_NUMBER = re.compile(r'(?<![\w.])\d{1,2}(?:\.\d{1,2})+(?![.\d])\s+(?=[А-ЯЁ])')
+NUMBERED_RULE = re.compile(r'(?<![\w.])(\d{1,2}(?:\.\d{1,2})+)\.?\s+(?=[А-ЯЁ])')
+NUMBER_REFERENCE = re.compile(
+    r'\b(?:пп?|пункт\w*|подпункт\w*|раздел\w*|рис\.?|рисун\w*|табл\.?|таблиц\w*|'
+    r'формул\w*|пример\w*|гост)\.?\s*$', re.IGNORECASE)
+LIST_ITEM = re.compile(r'^(?:[—–•●▪_\uf02d\uf0b7-]|\(?[а-я0-9]{1,2}\))\s+', re.IGNORECASE)
+LINKED_CONDITION = re.compile(r'^(?:при этом|в этом случае|в противном случае|за исключением|однако)\b',
+                              re.IGNORECASE)
+FOOTNOTE = re.compile(r'\n\s*\n\s*[*\uf02a]')
+SENTENCE_END = re.compile(r'[.!?][»")]*(?=\s+|$)')
 RULE_BOUNDARY = re.compile(
     r'[.!?;]\s+(?=[А-ЯЁ])|(?<![\w.])\d{1,2}(?:\.\d{1,2})+\.?\s+(?=(?:[—–-]\s*)?[А-ЯЁ])'
 )
@@ -90,6 +100,41 @@ EDUCATION_NEGATION = re.compile(
 )
 CONTEXT_MATCHES = 5
 CONTEXT_LIMIT = 17
+ANSWER_CONTEXT_LIMIT = 20
+ANSWER_FTS_WINDOW = 150
+FORM_HEADING = re.compile(r'^(?:форм[аы]|образ(?:ец|цы)|бланк(?:и)?|шаблон(?:ы)?|пример(?:ы)?)\b', re.I)
+APPENDIX_HEADING = re.compile(
+    r'^(?P<label>(?:приложение|(?:продолжение|окончание)\s+приложения)\s+(?:№\s*)?'
+    r'(?P<code>(?-i:[А-ЯЁA-Z])(?:[.-]\d+)?|\d+(?:[.-]\d+)*)(?![\w-]))'
+    r'(?:\s*\((?P<status>обязательное|рекомендуемое|справочное)\))?', re.I,
+)
+UNNUMBERED_APPENDIX = re.compile(
+    r'^приложение(?:[ \t]*\((?:обязательное|рекомендуемое|справочное)\)|[ \t]+к[ \t]+[^\n]+)?[ \t]*(?=\n|$)',
+    re.I,
+)
+APPENDIX_REQUEST = re.compile(r'\b(?i:приложени[еяюи])\s+(?:№\s*)?([А-ЯЁA-Z](?:[.-]\d+)?|\d+(?:[.-]\d+)*)(?!\w)')
+FORM_FOLLOWUP = re.compile(
+    r'(?:[.?!;]\s*|\bи\s+|\bа также\s+)(?=(?:что|кто|кем|кому|как\w*|где|куда|когда|сколько|нужно ли)\b)',
+    re.I,
+)
+FORM_NAVIGATION = re.compile(
+    r'\b(?:где\s+(?:можно\s+)?(?:взять|найти|скачать|открыть|получить|посмотреть|искать|находится)'
+    r'|скача\w*|скинь\w*|пришли\w*|покаж\w*|найди\w*|дайте|нуж(?:ен|на|но|ны))\b', re.I,
+)
+FORM_FIELDS = re.compile(
+    r'\b(?:Министерство\s+[а-яё]+\s+и\s+[а-яё]+|Проректору\b|Директору\b|'
+    r'(?:ФИО|Фамилия|Имя|Подпись|Дата|Адрес|Телефон)\s*(?=[:_])|Прошу\b)|_{2,}'
+)
+FORM_STATEMENT = re.compile(r'\b(?:приведен\w*|представлен\w*|заполня\w*|оформля\w*|'
+                            r'следует|долж\w*|содержит|указан\w*|использу\w*)\b', re.I)
+FORM_IGNORED = frozenset(
+    'пример примеры примера оформления оформление оформлении студент студентов студента студенты '
+    'обучающийся обучающегося обучающихся обучающимся студенческая студенческий во спо колледжа колледже '
+    'колледж сто именно нашего нашей наш мне нужен нужна нужны нужной можно найди найдите найти '
+    'скиньте скинь пришлите пришли покажите покажи дайте скачайте скачать открывать открыть '
+    'искать посмотреть находится получу получить страница странице страниц чтобы распечатать какой '
+    'положение положении стандарте документ документа сам саму'.split()
+)
 
 
 def normalize(text: str) -> str:
@@ -476,7 +521,7 @@ def _page_continuation(chunks: tuple[Chunk, ...], index: int) -> Chunk | None:
     if following.page != current.page + 1:
         return None
     head = PAGE_HEADER.sub('', current.text).strip()
-    head = re.split(r'\n\s*\n\s*[*\uf02a]', head, maxsplit=1)[0].rstrip()
+    head = FOOTNOTE.split(head, maxsplit=1)[0].rstrip()
     if not CLAUSE_NUMBER.search(head):
         return None
     completed = bool(re.search(r'[.!?][»")]*$', head))
@@ -486,8 +531,6 @@ def _page_continuation(chunks: tuple[Chunk, ...], index: int) -> Chunk | None:
         body = PAGE_HEADER.sub('', following.text).strip()
         if not body:
             continue
-        # A lower-case opening can finish a sentence. A dash can continue a
-        # list. A new numbered item or a heading is independent.
         paragraph = body.split('\n\n', 1)[0]
         boundary = CLAUSE_NUMBER.search(paragraph)
         tail = paragraph[:boundary.start()].rstrip() if boundary else paragraph
@@ -507,6 +550,257 @@ def _page_continuation(chunks: tuple[Chunk, ...], index: int) -> Chunk | None:
                     tail = tail[:sentence.end()]
             return Chunk(current.document_id, tail, following.page)
     return None
+
+
+def numbered_rules(text):
+    """Find clause boundaries without splitting inline references and examples."""
+    return (match for match in NUMBERED_RULE.finditer(text)
+            if not NUMBER_REFERENCE.search(text[max(0, match.start() - 40):match.start()]))
+
+
+def _rule_continuation(chunks: tuple[Chunk, ...], index: int, page_context: str) -> Chunk | None:
+    current = chunks[index]
+    if current.page is None:
+        return None
+    head = PAGE_HEADER.sub('', page_context).strip()
+    head = FOOTNOTE.split(head, maxsplit=1)[0].rstrip()
+    rules = list(numbered_rules(head))
+    if not rules and not head.endswith((':', ';', ',')):
+        return None
+    rule = head[rules[-1].start():] if rules else head.rsplit('\n\n', 1)[-1]
+    completed = bool(re.search(r'[.!?][»")]*$', rule))
+    exception = None
+    if completed and rules:
+        code = re.escape(rules[-1].group().strip().rstrip('.'))
+        exception = re.compile(
+            rf'^Исключение\s+из\s+(?:этого\s+правила|(?:правила|пункта)\s+{code}(?![\d.]))\s*:\s*\S',
+            re.IGNORECASE,
+        )
+    paragraphs = []
+    for following in chunks[index + 1:]:
+        body = PAGE_HEADER.sub('', following.text).strip()
+        if following.page == current.page and (not body or body.startswith(('*', '\uf02a'))):
+            continue
+        if following.page != current.page + 1:
+            break
+        if body:
+            paragraphs.extend(body.split('\n\n'))
+    parts = []
+    for paragraph in paragraphs:
+        paragraph = paragraph.strip()
+        if not paragraph or paragraph.startswith(('*', '\uf02a')):
+            break
+        boundary = next(numbered_rules(paragraph), None)
+        tail = paragraph[:boundary.start()].rstrip() if boundary else paragraph
+        is_item = bool(LIST_ITEM.match(tail))
+        if not parts:
+            if completed and not (LINKED_CONDITION.match(tail) or exception and exception.match(tail)):
+                break
+            if not completed and not (is_item or re.match(r'^[а-яё]', tail)):
+                break
+        elif not (is_item or LINKED_CONDITION.match(tail)):
+            break
+        sentence = SENTENCE_END.search(tail)
+        if (sentence and not is_item and not LINKED_CONDITION.match(tail)
+                and not (exception and exception.match(tail))
+                and not LINKED_CONDITION.match(tail[sentence.end():].lstrip())):
+            tail = tail[:sentence.end()]
+        parts.append(tail)
+        if boundary:
+            break
+    if parts:
+        return Chunk(current.document_id, '\n\n'.join(parts), current.page + 1)
+    return None
+
+
+def form_appendix(result: SearchResult) -> str | None:
+    heading = APPENDIX_HEADING.match(result.excerpt)
+    return heading['code'] if heading else None
+
+
+def _form_stems(text):
+    return {_relevance_stem(word) for word in tokens(text)
+            if word not in FORM_WORDS | FORM_IGNORED | QUESTION_WORDS}
+
+
+def _form_request_text(query):
+    return FORM_FOLLOWUP.split(query, maxsplit=1)[0].strip()
+
+
+def _form_query_stems(query):
+    text = FORM_NAVIGATION.sub('', APPENDIX_REQUEST.sub('', STANDARD_NUMBER.sub('', query)))
+    return _form_stems(text)
+
+
+def ambiguous_forms(question, forms):
+    if len(forms) < 2:
+        return False
+    requests = re.split(r'\bи\b|,', _form_request_text(question), flags=re.I)
+    if len(requests) == 1:
+        return True
+    selected = set()
+    for request in requests:
+        wanted = _form_query_stems(request)
+        scores = [len(wanted & _form_stems(form.form_title or '')) for form in forms]
+        high = max(scores)
+        best = [i for i, score in enumerate(scores) if score and score == high]
+        if len(best) > 1:
+            return True
+        selected.update(best)
+    return len(selected) != len(forms)
+
+
+def _form_header_body(text):
+    body = PAGE_HEADER.sub('', text, count=1).strip()
+    if not APPENDIX_HEADING.match(body) and re.match(r'^\s*фгбоу\s+во\b', text, re.I):
+        # Some extracted page headers place their title after the page count.
+        # Keep the appendix if it follows that header, not a clause or a TOC.
+        header = re.match(r'^\s*фгбоу\s+во.{0,440}?всего листов\s+\d+\b'
+                          r'(?:(?!\d+\.\d+|оглавление|содержание).){0,120}?(?=приложение\s)',
+                          text, re.I | re.S)
+        if header:
+            return text[header.end():].strip()
+    return body
+
+
+@lru_cache(maxsize=4096)
+def _form_headings(text, pdf):
+    body = _form_header_body(text) if pdf else text.strip()
+    if _contents_only(body) or re.search(r'\n\s*\n\d+\s+Приложение\s', body, re.I):
+        return ()
+    paragraphs = re.split(r'\n\s*\n', body)
+    headings = []
+    for i, paragraph in enumerate(paragraphs if not pdf else paragraphs[:1]):
+        paragraph = paragraph.strip()
+        appendix = APPENDIX_HEADING.match(paragraph) or UNNUMBERED_APPENDIX.match(paragraph)
+        start = paragraph[appendix.end():].strip(' \t\r\n–—:') if appendix else paragraph
+        if not start and appendix and i + 1 < len(paragraphs):
+            start = paragraphs[i + 1].strip()
+        if not start or (not appendix and not FORM_HEADING.match(start)):
+            continue
+        # A collection of examples can carry a separate heading for the
+        # individual example in the same extracted paragraph.
+        nested = re.match(r'^Примеры\b.+?(?=\s+Пример\b)\s+', start, re.S)
+        if nested:
+            start = start[nested.end():]
+        field = FORM_FIELDS.search(start)
+        title = start[:field.start()].rstrip() if field else start
+        heading = FORM_HEADING.match(title)
+        if heading:
+            name = [_relevance_stem(word) for word in tokens(title[heading.end():])[:2]]
+            for echo in re.finditer(r'\s+(?=[А-ЯЁ][а-яё]+\s+[а-яё]+)', title):
+                if echo.start() <= heading.end():
+                    continue
+                restart = [_relevance_stem(word) for word in tokens(title[echo.end():])[:2]]
+                if len(name) == 2 and restart == name:
+                    title = title[:echo.start()]
+                    break
+        for label in re.finditer(r'(?<=\s)([А-ЯЁ]{4,})\d*(?=\s|$)', title):
+            if _relevance_stem(normalize(label[1])) in _form_stems(title[:label.start()]):
+                title = title[:label.start()]
+                break
+        title = ' '.join(title.split()).strip(' —–:')
+        if (not title or len(title.split()) > 22 or CONTENTS_ENTRY.search(title)
+                or FORM_STATEMENT.search(title) or re.search(r'[.;!?]\s+[А-ЯЁ]', title)):
+            continue
+        if not FORM_HEADING.match(title):
+            following = paragraphs[i + 1:i + 3]
+            if not (field or any(FORM_FIELDS.search(part) for part in following)):
+                continue
+        label = ' '.join(appendix[0].split()) if appendix else ''
+        if i and not label and headings and headings[-1][0] == title:
+            continue
+        headings.append((title, label))
+    return tuple(headings)
+
+
+def _form_results(query, documents, scoped, levels):
+    target = _form_request_text(query)
+    target_words = set(re.findall(r'[^\W_]+', normalize(target)))
+    if re.match(r'^\s*(?:нуж\w*|требу\w*)\s+ли\b', target, re.I):
+        return []
+    if not (FORM_HEADING.match(target) or FORM_NAVIGATION.search(target)
+            or ('где' in target_words and FORM_WORDS & target_words)):
+        return []
+    appendix = {normalize(code) for code in APPENDIX_REQUEST.findall(target)}
+    request = _form_query_stems(target)
+    if not request and not appendix:
+        return []
+    candidates = []
+    for doc in documents.values():
+        if scoped and doc.id not in scoped:
+            continue
+        declared = document_education_levels(doc)
+        if levels and declared and levels.isdisjoint(declared):
+            continue
+        doc_scope = ' '.join((doc.title, *doc.aliases))
+        doc_stems = _form_stems(doc_scope)
+        initials = ''.join(word[0] for word in tokens(doc_scope))
+        acronyms = {_relevance_stem(normalize(word)) for word in re.findall(r'\b[А-ЯЁA-Z]{2,6}\b', target)
+                    if normalize(word) in initials}
+        doc_stems.update(acronyms)
+        metadata = {(form.page, normalize(form.title)): form for form in doc.forms}
+        seen_pages = set()
+        for chunk in doc.chunks:
+            if chunk.table_cells:
+                continue
+            later_page_chunk = chunk.page is not None and chunk.page in seen_pages
+            seen_pages.add(chunk.page)
+            headings = _form_headings(chunk.text, chunk.page is not None)
+            if chunk.page is not None and not headings and not _contents_only(chunk.text):
+                # A short standalone page header can precede an appendix.
+                # Only page-specific declared forms may use this route.
+                parts = re.split(r'\n\s*\n', chunk.text, maxsplit=1)
+                if (len(parts) == 2 and len(parts[0]) <= 180
+                        and not re.search(r'[.;!?]|\b\d+\.\d+\b', parts[0])
+                        and not re.search(r'\b(?:содержание|оглавление)\b', parts[0], re.I)
+                        and (APPENDIX_HEADING.match(parts[1].strip())
+                             or UNNUMBERED_APPENDIX.match(parts[1].strip()))):
+                    headings = tuple((title, label) for title, label in _form_headings(parts[1], True)
+                                     if (chunk.page, normalize(title)) in metadata)
+            for title, label in headings:
+                form = metadata.get((chunk.page, normalize(title)))
+                # Later page fragments can be a continuation of an ordinary
+                # rule. Require both an actual appendix heading and matching
+                # page-specific form metadata before treating one as a form.
+                if later_page_chunk and (not form or not (APPENDIX_HEADING.match(label)
+                                                          or UNNUMBERED_APPENDIX.match(label))):
+                    continue
+                if form and form.level and levels and levels.isdisjoint(form.level.split(' и ')):
+                    continue
+                marker = APPENDIX_HEADING.match(label)
+                if appendix and (not marker or normalize(marker['code']) not in appendix):
+                    continue
+                title_stems = _form_stems(title)
+                variants = [title_stems, *(_form_stems(alias) for alias in form.aliases)] if form else [title_stems]
+                # Parenthetical explanations can be used as alternate names.
+                alternate = re.sub(r'\b[\w-]+\s+\(([^()]+)\)', r'\1', title)
+                if alternate != title:
+                    variants.append(_form_stems(alternate))
+                source = SearchResult(doc.id, doc.title, '\n'.join(filter(None, (label, title))),
+                                      chunk.page, doc.download_url, fragment=chunk.text, form_title=title,
+                                      education_scope=tuple(sorted(declared)))
+                candidates.append((source, title_stems, variants, doc_stems))
+
+    def matching(wanted):
+        scores = []
+        for source, title_stems, variants, doc_stems in candidates:
+            if not wanted and appendix:
+                scores.append((0, source))
+                continue
+            for variant in variants:
+                if variant & wanted and variant <= wanted | doc_stems and wanted <= title_stems | variant | doc_stems:
+                    scores.append((len(wanted & title_stems), source))
+                    break
+        best = max((score for score, _ in scores), default=-1)
+        return [source for score, source in scores if score == best]
+
+    forms = matching(request)
+    if not forms and re.search(r'\bи\b', target, re.I):
+        parts = [matching(_form_query_stems(part)) for part in re.split(r'\bи\b', target, flags=re.I)]
+        if all(parts):
+            forms = [form for part in parts for form in part]
+    return list({(form.id, form.page, form.form_title): form for form in forms}.values())
 
 
 class SearchService:
@@ -567,17 +861,23 @@ class SearchService:
         with self._search_lock:
             return self._search_snapshot(query, with_context=True)
 
-    def _search_snapshot(self, query, *, with_context=False):
+    def retrieve_for_answer(self, query: str, *, reformulations: tuple[str, ...] = ()) -> list[SearchResult]:
+        """Return a broad pool requiring evidence verification before display."""
+        with self._search_lock:
+            return self._search_snapshot(query, with_context=True, reformulations=reformulations)
+
+    def _search_snapshot(self, query, *, with_context=False, reformulations=None):
         # A writer may replace index rows between the provider's metadata reads
         # and the FTS query. Read both from one SQLite snapshot, including when
         # a caller already owns a surrounding transaction.
         self.connection.execute('SAVEPOINT search_snapshot')
         try:
-            return self._search(query, with_context=with_context)
+            return self._search(query, with_context=with_context, reformulations=reformulations)
         finally:
             self.connection.execute('RELEASE SAVEPOINT search_snapshot')
 
-    def _search(self, query: str, *, with_context: bool = False) -> list[SearchResult]:
+    def _search(self, query: str, *, with_context: bool = False,
+                reformulations: tuple[str, ...] | None = None) -> list[SearchResult]:
         words = tokens(query)
         if not words:
             return []
@@ -594,67 +894,20 @@ class SearchService:
             return []
         query_words = re.findall(r'[^\W_]+', normalized_query)
         levels = education_levels(EDUCATION_NEGATION.sub('', query))
-        form_followup = bool(with_context and re.search(
-            r'(?:[.?!]\s*|\bи\s+)(?:что|кто|как|куда|когда|сколько|каки\w*)\b', normalized_query))
-        form_results = []
-        if (FORM_WORDS.intersection(query_words) or any(word.startswith('скача') for word in query_words)) and (form_followup or not any(
-                word.startswith(('заполн', 'оформля', 'записыва')) for word in query_words)):
-            stemmer = snowballstemmer.stemmer('russian')
-            query_key = ' '.join(stemmer.stemWords([word for word in query_words if word not in STOP_WORDS]))
-            query_stems = set(query_key.split())
-            forms = []
-            reordered_forms = []
-            short_diary = bool(with_context and re.search(
-                r'\b(?:форм[аыуе]|бланк(?:а|и)?|шаблон(?:а)?|образец)\s+'
-                r'дневник\w*\s+спо(?=\s*(?:$|'
-                r'[.?!]\s*(?:$|(?:что|кто|как|куда|когда|сколько|каки\w*)\b)|'
-                r'и\s+(?:что|кто|как|куда|когда|сколько|каки\w*)\b))', normalized_query))
-            diary_forms = []
-            for doc in documents.values():
-                if scoped and doc.id not in scoped:
+        if reformulations is not None:
+            return self._retrieve_for_answer(query, reformulations, documents, scoped, standards, levels)
+        forms = _form_results(query, documents, scoped, levels)
+        form_followup = bool(with_context and FORM_FOLLOWUP.search(normalized_query))
+        if forms and not form_followup:
+            if with_context:
+                return forms
+            chosen = set()
+            for form in forms:
+                if len(chosen) == 3 and form.id not in chosen:
                     continue
-                declared_levels = document_education_levels(doc)
-                if levels and declared_levels and declared_levels.isdisjoint(levels):
-                    continue
-                for form in doc.forms:
-                    if levels and not levels.intersection(form.level.split(' и ')):
-                        continue
-                    if short_diary and re.search(r'\bдневник\w*\b', normalize(form.title)):
-                        diary_forms.append((doc, form))
-                    aliases = [' '.join(stemmer.stemWords([word for word in re.findall(r'[^\W_]+', normalize(alias))
-                                                          if word not in STOP_WORDS])) for alias in form.aliases]
-                    exact = any(alias and re.search(r'(?<!\w)' + re.escape(alias) + r'(?!\w)', query_key)
-                                for alias in aliases)
-                    # Longer aliases can name the form and its institution in
-                    # different sentences. Require every meaningful alias word.
-                    reordered = any(len(alias.split()) >= 3 and set(alias.split()) <= query_stems
-                                    for alias in aliases)
-                    if not exact and not reordered:
-                        continue
-                    chunk = next((chunk for chunk in doc.chunks if chunk.page == form.page
-                                  and normalize(form.title) in normalize(chunk.text)), None)
-                    if chunk is not None:
-                        result = SearchResult(doc.id, doc.title, excerpt(chunk.text, tokens(form.title)),
-                                              chunk.page, doc.download_url, fragment=chunk.text,
-                                              form_title=form.title,
-                                              education_scope=tuple(sorted(declared_levels)))
-                        (forms if exact else reordered_forms).append(result)
-            if not forms:
-                forms = reordered_forms
-            if not forms and len(diary_forms) == 1:
-                doc, form = diary_forms[0]
-                if normalize(form.title) == 'форма дневника практики':
-                    chunk = next((chunk for chunk in doc.chunks if chunk.page == form.page
-                                  and normalize(form.title) in normalize(chunk.text)), None)
-                    if chunk is not None:
-                        forms.append(SearchResult(doc.id, doc.title, excerpt(chunk.text, tokens(form.title)),
-                                                  chunk.page, doc.download_url, fragment=chunk.text,
-                                                  form_title=form.title,
-                                                  education_scope=tuple(sorted(document_education_levels(doc)))))
-            if forms:
-                if not form_followup:
-                    return forms
-                form_results = forms
+                chosen.add(form.id)
+            return [form for form in forms if form.id in chosen]
+        form_results = forms
         phrases = _entity_phrases(query, self.entity_extractor)
         academic = _academic_terms(words)
         # These queries already have a scope-aware route that retrieves the
@@ -726,6 +979,167 @@ class SearchService:
                                         education_scope=tuple(sorted(declared_levels))))
             seen.add(document_id)
             if len(results) == 3:
+                break
+        return results
+
+    def _retrieve_for_answer(self, query, reformulations, documents, scoped, standards, levels):
+        declared_levels = {doc.id: document_education_levels(doc) for doc in documents.values()}
+        allowed = {doc_id for doc_id, declared in declared_levels.items()
+                   if (not scoped or doc_id in scoped)
+                   and (not levels or not declared or not declared.isdisjoint(levels))}
+        if not allowed:
+            return []
+        scope_filter = ''
+        scope_values = []
+        excluded = documents.keys() - allowed
+        if excluded:
+            scope_values = sorted(allowed if len(allowed) <= len(excluded) else excluded)
+            operation = 'IN' if len(allowed) <= len(excluded) else 'NOT IN'
+            scope_filter = f'AND document_id {operation} ({", ".join("?" for _ in scope_values)})'
+
+        variants = [query]
+        seen_queries = {normalize(query).strip()}
+        for variant in reformulations[:3]:
+            key = normalize(variant).strip() if isinstance(variant, str) else ''
+            if key and key not in seen_queries:
+                variants.append(variant[:350])
+                seen_queries.add(key)
+        phrases = _entity_phrases(query, self.entity_extractor)
+        standard_terms = {'сто', *(part for pair in standards for part in pair)}
+        metadata = {doc_id: _relevance_stems(tokens(' '.join((documents[doc_id].title, *documents[doc_id].aliases))))
+                    for doc_id in allowed}
+        ranked_rows = []
+        bodies = {}
+        stemmer = snowballstemmer.stemmer('russian')
+        for index, variant in enumerate(variants):
+            variant_words = tokens(variant)
+            words = [word for word in variant_words if word not in QUESTION_WORDS]
+            if standards:
+                words = [word for word in words if word not in standard_terms]
+            academic = _academic_terms(variant_words)
+            keywords = expand_query(words + academic)
+            if not keywords:
+                continue
+            relevance = _DocumentRelevance(variant, words, academic)
+            prefixes = relevance.expanded_prefixes(keywords)
+            prefixes.update(stem for word in keywords
+                            if re.fullmatch('[а-я]{4,}', word)
+                            and len(stem := stemmer.stemWord(word)) >= 3)
+            terms = keywords + (phrases if index == 0 else [])
+            clauses = [f'"{term}"' for term in terms] + [f'"{stem}"*' for stem in sorted(prefixes)]
+            expression = 'text : (' + ' OR '.join(clauses) + ')'
+            rows = self.connection.execute(
+                'SELECT rowid, document_id, page, original FROM chunks WHERE chunks MATCH ? '
+                f'{scope_filter} ORDER BY bm25(chunks), rowid LIMIT ?',
+                [expression, *scope_values, ANSWER_FTS_WINDOW],
+            )
+            candidates = []
+            frequency = Counter()
+            for position, row in enumerate(rows):
+                rowid, doc_id, page, text = row
+                if doc_id not in allowed:
+                    continue
+                if rowid not in bodies:
+                    body = PAGE_HEADER.sub('', text, count=1) if page is not None else text
+                    if page is None:
+                        chunk = self._chunk(documents, doc_id, page, text, rowid)
+                        if chunk and chunk.table_headers:
+                            body = '\n\n'.join((*chunk.table_headers, body))
+                    units = () if page is not None and _contents_only(body) else (
+                        tuple(_relevance_stems(tokens(unit)) for unit in RULE_BOUNDARY.split(body)))
+                    bodies[rowid] = (set().union(*units), units)
+                body, units = bodies[rowid]
+                if not units:
+                    continue
+                hits = relevance._matching(body)
+                local_hits = [relevance._matching(unit) for unit in units]
+                frequency.update(hits)
+                candidates.append((row, position, hits, local_hits))
+
+            weights = {stem: weight * log1p((len(candidates) + 1) / (frequency[stem] + 1))
+                       for stem, weight in relevance.weights.items()}
+
+            def score(candidate):
+                (_, doc_id, _, _), position, hits, local_hits = candidate
+                detail = relevance._matching(metadata[doc_id]) - hits
+                coverage = sum(weights[stem] for stem in sorted(hits))
+                local = max((sum(weights[stem] for stem in sorted(unit)) for unit in local_hits), default=0)
+                return (coverage + local + 0.3 / (1 + position / 8)
+                        + 0.25 * relevance._weight(detail))
+
+            ranked_rows.append([row for row, *_ in sorted(candidates, key=score, reverse=True)])
+
+        def source_key(row):
+            rowid, doc_id, page, _ = row
+            return (doc_id, page) if page is not None else (doc_id, None, rowid)
+
+        # Merge by physical page before accumulating ranks: matching several
+        # chunks on one page should occupy only one position per search.
+        fusion = Counter()
+        representative = {}
+        first_rows = []
+        for ranking in ranked_rows:
+            unique = {}
+            for row in ranking:
+                unique.setdefault(source_key(row), row)
+            if unique:
+                first_rows.append(next(iter(unique.values())))
+            for position, (key, row) in enumerate(unique.items()):
+                fusion[key] += 1 / (8 + position)
+                representative.setdefault(key, row)
+        combined = [representative[key] for key, _ in fusion.most_common()]
+        if len(scoped) > 1:
+            first_by_document = {}
+            for row in combined:
+                first_by_document.setdefault(row[1], row)
+            first_rows = list(first_by_document.values()) + first_rows
+
+        results = []
+        seen = set()
+        positions = {}
+        query_words = tokens(query)
+
+        def append(rowid, doc_id, page, text):
+            key = source_key((rowid, doc_id, page, text))
+            if key in seen or len(results) >= ANSWER_CONTEXT_LIMIT:
+                return
+            seen.add(key)
+            doc = documents[doc_id]
+            chunk = self._chunk(documents, doc_id, page, text, rowid)
+            page_context = None
+            continuation = None
+            if page is not None:
+                if doc_id not in positions:
+                    by_page = {}
+                    for i, part in enumerate(doc.chunks):
+                        by_page.setdefault(part.page, []).append(i)
+                    positions[doc_id] = by_page
+                indices = positions[doc_id].get(page, ())
+                if indices:
+                    page_context = '\n\n'.join(doc.chunks[i].text for i in indices)
+                    continuation = _rule_continuation(doc.chunks, indices[-1], page_context)
+            results.append(SearchResult(
+                doc_id, doc.title, excerpt(text, query_words), page, doc.download_url,
+                fragment=text, continuation=continuation, index_rowid=rowid,
+                table_headers=chunk.table_headers if chunk else (),
+                table_cells=chunk.table_cells if chunk else (),
+                table_header_cells=chunk.table_header_cells if chunk else (),
+                table_snapshot=self._table_snapshot(doc, chunk),
+                education_scope=tuple(sorted(declared_levels[doc_id])),
+                table_index=chunk.table_index if chunk else None,
+                page_context=page_context,
+            ))
+            previous = positions.get(doc_id, {}).get(page - 1) if page is not None else None
+            if previous:
+                previous_text = '\n\n'.join(doc.chunks[i].text for i in previous)
+                tail = _rule_continuation(doc.chunks, previous[-1], previous_text)
+                if tail and tail.text.split('\n\n', 1)[0] in text:
+                    head = doc.chunks[previous[-1]]
+                    append(head.index_rowid or self._chunk_rowids.get(id(head)), doc_id, head.page, head.text)
+
+        for row in first_rows + combined:
+            append(*row)
+            if len(results) >= ANSWER_CONTEXT_LIMIT:
                 break
         return results
 
@@ -871,7 +1285,8 @@ class SearchService:
                     if previous_index >= 0:
                         previous = doc.chunks[previous_index]
                         tail = _page_continuation(doc.chunks, previous_index)
-                        if tail is not None and tail.page == page and tail.text in PAGE_HEADER.sub('', text):
+                        if (tail is not None and tail.page == page
+                                and tail.text.split('\n\n', 1)[0] in PAGE_HEADER.sub('', text)):
                             append(doc_id, previous.page, previous.text,
                                    previous.index_rowid or self._chunk_rowids.get(id(previous)))
                 results.append(SearchResult(doc_id, doc.title, excerpt(text, words), page, doc.download_url,

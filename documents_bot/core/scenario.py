@@ -9,7 +9,7 @@ import snowballstemmer
 
 from .search import QUESTION_WORDS, STOP_WORDS, education_levels, normalize, standard_revisions
 from ..ai.queue import RAGQueueFull
-from ..ai.rag import GroundedAnswer
+from ..ai.rag import GroundedAnswer, RAGAnswerer
 
 logger = logging.getLogger(__name__)
 
@@ -71,16 +71,15 @@ def clarification_kind(question, results):
 
 
 def select_documents(results):
-    by_document = {}
-    for result in results:
-        by_document.setdefault((result.id, result.page) if result.form_title else result.id, result)
     documents = []
-    ordinary_count = 0
-    for result in by_document.values():
-        if not result.form_title:
-            if ordinary_count >= 3:
-                continue
-            ordinary_count += 1
+    seen = set()
+    document_ids = set()
+    for result in results:
+        key = (result.id, result.page, result.form_title) if result.form_title else result.id
+        if key in seen or (result.id not in document_ids and len(document_ids) >= 3):
+            continue
+        seen.add(key)
+        document_ids.add(result.id)
         documents.append(result)
     return documents
 
@@ -95,9 +94,11 @@ class AnswerSelection:
     overloaded: bool
     notice: str = ""
     summary_sources: tuple = ()
+    verified_excerpt_sources: tuple = ()
 
 
-async def select_answer(question, results, mode, answerer, rag_queue):
+async def select_answer(question, results, mode, answerer, rag_queue, *, retrieve_rules=None):
+    generated = None
     sources = ()
     insufficient = False
     failed = False
@@ -105,34 +106,32 @@ async def select_answer(question, results, mode, answerer, rag_queue):
     summary = None
     answer = None
     try:
-        answer_with_sources = getattr(answerer, 'answer_with_sources', None)
-        prepare = getattr(answerer, 'prepare_answer', None)
-        prepared = (await asyncio.to_thread(prepare, question, results)
-                    if prepare is not None else None)
-        if isinstance(prepared, GroundedAnswer):
-            answer = prepared
-            generated, sources = (answer.text, answer.sources) if answer else (None, ())
-            summary = getattr(answer, 'summary', None) if answer else None
-            insufficient = bool(answer and getattr(answer, 'insufficient', False))
-            failed = bool(answer and getattr(answer, 'failed', False))
-        elif prepared is not None:
-            generate = answerer.answer_prepared
-            if getattr(answerer, 'summary_enabled', False):
-                generate = partial(generate, allow_summary=(mode == 'rag_summary'))
-            answer = await rag_queue.run(generate, question, results, prepared)
-            generated, sources = (answer.text, answer.sources) if answer else (None, ())
-            summary = getattr(answer, 'summary', None) if answer else None
-            insufficient = bool(answer and getattr(answer, 'insufficient', False))
-            failed = bool(answer and getattr(answer, 'failed', False))
-        elif answer_with_sources is None:
-            generated = await rag_queue.run(answerer.answer, question, results)
-            sources = ()
+        answer_retrieved = getattr(answerer, 'answer_retrieved', None)
+        if mode == 'rag_summary' and retrieve_rules is not None and answer_retrieved is not None:
+            answer = await rag_queue.run(answer_retrieved, question, results, retrieve_rules)
         else:
-            answer = await rag_queue.run(answer_with_sources, question, results)
-            generated, sources = (answer.text, answer.sources) if answer else (None, ())
-            summary = getattr(answer, 'summary', None) if answer else None
-            insufficient = bool(answer and getattr(answer, 'insufficient', False))
-            failed = bool(answer and getattr(answer, 'failed', False))
+            answer_with_sources = getattr(answerer, 'answer_with_sources', None)
+            prepare = getattr(answerer, 'prepare_answer', None)
+            if isinstance(answerer, RAGAnswerer):
+                prepare = partial(prepare, allow_summary=(mode == 'rag_summary'))
+            prepared = (await asyncio.to_thread(prepare, question, results)
+                        if prepare is not None else None)
+            if isinstance(prepared, GroundedAnswer):
+                answer = prepared
+            elif prepared is not None:
+                generate = answerer.answer_prepared
+                if getattr(answerer, 'summary_enabled', False):
+                    generate = partial(generate, allow_summary=(mode == 'rag_summary'))
+                answer = await rag_queue.run(generate, question, results, prepared)
+            elif answer_with_sources is None:
+                generated = await rag_queue.run(answerer.answer, question, results)
+            else:
+                answer = await rag_queue.run(answer_with_sources, question, results)
+        if answer is not None:
+            generated, sources = answer.text, answer.sources
+            summary = getattr(answer, 'summary', None)
+            insufficient = bool(getattr(answer, 'insufficient', False))
+            failed = bool(getattr(answer, 'failed', False))
     except (RAGQueueFull, asyncio.TimeoutError):
         overloaded = True
         generated = None
@@ -140,7 +139,8 @@ async def select_answer(question, results, mode, answerer, rag_queue):
         logger.error('Генерация ответа недоступна; показаны источники')
         generated = None
     return AnswerSelection(generated, tuple(sources), summary, insufficient, failed, overloaded,
-                           getattr(answer, "notice", ""), getattr(answer, "summary_sources", ()))
+                           getattr(answer, "notice", ""), getattr(answer, "summary_sources", ()),
+                           tuple(getattr(answer, "verified_excerpt_sources", ())))
 
 
 def should_combine_clarification(question, kind, replied):

@@ -66,3 +66,5 @@ class SearchResult:
     # tuple is a document for which no education level was declared.
     education_scope: tuple[str, ...] | None = None
     table_index: int | None = None
+    # Full text of the physical PDF page in source order for answer grounding.
+    page_context: str | None = None

@@ -10,7 +10,7 @@ VENV ?= .venv
 RAG_MODEL ?= .models/Qwen3.5-9B-Q8_0.gguf
 
 .DEFAULT_GOAL := help
-.PHONY: help setup env venv install install-ml run run-basic run-rag index test check-venv
+.PHONY: help setup env venv install install-ml run run-basic run-rag index check-venv
 
 ifeq ($(OS),Windows_NT)
 help:
@@ -22,7 +22,6 @@ help:
 	@echo make run-basic - start search without models
 	@echo make run-rag - start bot with local GGUF model
 	@echo make index - update document index
-	@echo make test - run tests
 
 setup: env install
 
@@ -55,8 +54,6 @@ run-rag: check-venv
 index: check-venv
 	"$(VENV_PYTHON)" -m documents_bot.import_documents
 
-test: check-venv
-	"$(VENV_PYTHON)" -m pytest
 else
 help:
 	@printf '%s\n' \
@@ -67,8 +64,7 @@ help:
 		'make run         Запустить бота с настройками из .env' \
 		'make run-basic   Запустить бота в режиме полнотекстового поиска' \
 		'make run-rag     Запустить бота с локальной моделью GGUF' \
-		'make index       Синхронизировать индекс с папкой документов' \
-		'make test        Запустить pytest'
+		'make index       Синхронизировать индекс с папкой документов'
 
 setup: env install
 
@@ -112,8 +108,5 @@ run-rag: check-venv
 
 index: check-venv
 	"$(VENV_PYTHON)" -m documents_bot.import_documents
-
-test: check-venv
-	"$(VENV_PYTHON)" -m pytest
 
 endif

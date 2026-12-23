@@ -4,12 +4,14 @@ import io
 import logging
 import secrets
 import time
+from dataclasses import replace
 
 from ..logging_setup import elapsed_ms, event
 from ..core.models import SearchResult
 from ..core.storage import format_pdf_warning
 from ..core.scenario import clarification_kind, CLARIFICATIONS, select_answer, select_documents
 from ..ai.queue import RAGQueue
+from ..ai.rag import INSUFFICIENT_INFORMATION
 from .uploads import MAX_UPLOAD_BYTES, UploadError, UploadResult
 
 logger = logging.getLogger(__name__)
@@ -71,9 +73,26 @@ def _url_parts(url: str) -> list[str]:
     return [f'Ссылка, часть {i}/{len(parts)}:\n{part}' for i, part in enumerate(parts, 1)]
 
 
-def _source_blocks(result: SearchResult, *, include_excerpt: bool = True) -> list[str]:
+def _plain_text_blocks(text: str) -> list[str]:
+    """Split escaped text without breaking an HTML entity or a Unicode character."""
+    blocks, current, length = [], [], 0
+    for char in text:
+        escaped = html.escape(char)
+        size = _message_length(escaped)
+        if length + size > MESSAGE_LIMIT:
+            blocks.append(''.join(current))
+            current, length = [], 0
+        current.append(escaped)
+        length += size
+    if current:
+        blocks.append(''.join(current))
+    return blocks
+
+
+def _source_blocks(result: SearchResult, *, include_excerpt: bool = True,
+                   first_limit: int = MESSAGE_LIMIT) -> list[str]:
     card = format_results([result], include_excerpt=include_excerpt)
-    if _message_length(card) <= MESSAGE_LIMIT:
+    if _message_length(card) <= first_limit:
         return [card]
 
     # Keep a rule and its conditions intact. If one excerpt itself cannot fit,
@@ -91,16 +110,20 @@ def _source_blocks(result: SearchResult, *, include_excerpt: bool = True) -> lis
         contents.append(html.escape(result.excerpt))
     link = (f'<a href="{html.escape(result.download_url, quote=True)}">Открыть документ</a>'
             if result.download_url else 'Ссылка пока недоступна')
-    separate_url = bool(result.download_url and _message_length(metadata + '\n' + link) > MESSAGE_LIMIT - 200)
-    if separate_url:
-        link = 'Полная ссылка приведена далее по частям.'
     complete = '\n'.join([metadata, *contents, link])
-    if _message_length(complete) > MESSAGE_LIMIT:
-        complete = '\n'.join([metadata, 'Выдержка не помещается в сообщение; откройте документ.', link])
-    blocks = [complete]
-    if separate_url:
-        blocks.extend(_url_parts(result.download_url))
-    return blocks
+    if _message_length(complete) <= first_limit:
+        return [complete]
+    # Keep a complete excerpt with its location; move the whole link to a
+    # later block when only their combination exceeds the available space.
+    evidence = '\n'.join([metadata, *contents])
+    if _message_length(evidence) <= first_limit:
+        if _message_length(link) <= MESSAGE_LIMIT:
+            return [evidence, link]
+        return [evidence, *_url_parts(result.download_url)]
+    omitted = '\n'.join([metadata, 'Выдержка не помещается в сообщение; откройте документ.'])
+    if _message_length(link) <= MESSAGE_LIMIT:
+        return [omitted, link]
+    return [omitted, *_url_parts(result.download_url)]
 
 
 def _pack_messages(blocks: list[str]) -> list[str]:
@@ -130,6 +153,19 @@ def _result_messages(results: list[SearchResult], *, include_excerpt: bool = Tru
         return [NOT_FOUND]
     return _pack_messages([block for result in results
                            for block in _source_blocks(result, include_excerpt=include_excerpt)])
+
+
+def _timeout_search_results(results: list[SearchResult]) -> list[SearchResult]:
+    """Use a complete original fragment when a search snippet was cut off."""
+    complete = []
+    for result in results:
+        fragment = (result.fragment or '').strip()
+        if (result.excerpt.endswith('…') and fragment and len(fragment) <= 2400
+                and fragment.endswith(('.', '!', '?', '»'))
+                and not result.continuation and not result.table_cells):
+            result = replace(result, excerpt=fragment)
+        complete.append(result)
+    return complete
 
 
 def create_dispatcher(search_service, *, answerer=None, upload_service=None, admin_ids=(), default_mode='sources', require_mode_selection=False):
@@ -289,6 +325,9 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
         if request_versions.get(key) != version:
             return
         use_rag = answerer is not None and mode in ('rag', 'rag_summary')
+        retrieve_rules = (getattr(search_service, 'retrieve_for_answer', None)
+                          if mode == 'rag_summary' and getattr(answerer, 'summary_enabled', False)
+                          and getattr(answerer, 'answer_retrieved', None) else None)
         search = search_service.retrieve if use_rag else search_service.search
         try:
             results = await asyncio.to_thread(search, question)
@@ -315,12 +354,17 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
         documents = select_documents(results)
         response = format_results(documents)
         responses = [response] if _message_length(response) <= MESSAGE_LIMIT else _result_messages(documents)
-        if use_rag and results:
-            selected = await select_answer(question, results, mode, answerer, rag_queue)
+        if use_rag and (results or retrieve_rules is not None):
+            selected = await select_answer(question, results, mode, answerer, rag_queue, retrieve_rules=retrieve_rules)
             generated, sources, summary = selected.generated, selected.sources, selected.summary
             insufficient, failed, overloaded = selected.insufficient, selected.failed, selected.overloaded
             confirmed = False
+            blocks = []
             if not generated:
+                if overloaded:
+                    # These are search results, not independently verified
+                    # answer sources. Keep the whole bounded original rule.
+                    responses = _result_messages(_timeout_search_results(documents))
                 notice = ('Модель занята. Показаны результаты поиска.' if overloaded else
                           'Не удалось сформировать краткий ответ. Показаны результаты поиска.'
                           if mode == 'rag_summary' else
@@ -331,15 +375,24 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
                 else:
                     responses.insert(0, notice)
             if generated:
-                if insufficient:
+                if insufficient and (mode != 'rag_summary' or generated == INSUFFICIENT_INFORMATION):
                     generated = f'{generated}\n{CLARIFY_QUERY}'
                 cited = {(source.id, source.page): source for source in sources}
                 if insufficient or failed:
-                    cards = '<b>Результаты поиска</b>\n\n' + format_results(documents, include_excerpt=False) if documents else ''
+                    cards = format_results(documents, include_excerpt=failed) if documents else ''
+                    if cards:
+                        heading = 'Показаны результаты поиска.' if failed else '<b>Результаты поиска</b>'
+                        cards = heading + '\n\n' + cards
                 else:
                     cards = format_results(list(cited.values()), include_excerpt=False) if cited else response
                 candidate = f'{html.escape(generated)}\n\n{cards}' if cards else html.escape(generated)
-                if not (insufficient or failed) and sources:
+                verified_excerpts = tuple(source for source in selected.verified_excerpt_sources
+                                          if source in sources and source.excerpt.strip())
+                if mode == 'rag_summary' and (insufficient or failed) and verified_excerpts:
+                    blocks = [*_plain_text_blocks(generated), '<b>Подтверждённые выдержки</b>']
+                    blocks.extend(block for source in verified_excerpts for block in _source_blocks(source))
+                    responses = _pack_messages(blocks)
+                elif not (insufficient or failed) and sources:
                     supporting = selected.summary_sources if summary else ()
                     if supporting and all(source in sources for source in supporting):
                         ordered = [source for source in sources if source in supporting]
@@ -349,29 +402,55 @@ def create_dispatcher(search_service, *, answerer=None, upload_service=None, adm
                         ordered = sources
                     blocks = [block for source in ordered for block in _source_blocks(source)]
                     notice = selected.notice
-                    if notice:
+                    if notice and not (mode == 'rag_summary' and summary):
                         blocks.append(html.escape(notice) if _message_length(html.escape(notice)) <= MESSAGE_LIMIT
                                       else 'Дополнительное пояснение не помещается в сообщение.')
                     responses = _pack_messages(blocks)
-                    confirmed = all(html.escape(source.excerpt) in '\n'.join(_source_blocks(source))
+                    confirmed = all(source.excerpt.strip() and html.escape(source.excerpt) in '\n'.join(_source_blocks(source))
                                     for source in supporting)
                 elif _message_length(candidate) <= MESSAGE_LIMIT:
                     responses = [candidate]
                 elif (insufficient or failed) and _message_length(html.escape(generated)) <= MESSAGE_LIMIT:
                     blocks = [html.escape(generated)]
                     if documents:
-                        blocks.append('<b>Результаты поиска</b>')
+                        blocks.append('Показаны результаты поиска.' if failed else '<b>Результаты поиска</b>')
                         blocks.extend(block for document in documents
-                                      for block in _source_blocks(document, include_excerpt=False))
+                                      for block in _source_blocks(document, include_excerpt=failed))
                     responses = _pack_messages(blocks)
                 else:
                     logger.warning('Ответ с источниками не помещается в сообщение; показаны источники')
             if mode == 'rag_summary':
                 if summary and confirmed:
                     heading = '<b>Краткий ответ</b>\n\n' + html.escape(summary)
-                    responses = _pack_messages([heading, '<b>Выдержки из документов</b>', *responses])
-                elif (generated and not insufficient and not selected.notice
-                      and not (confirmed and sources and all(source.form_title for source in sources) and not failed)):
+                    prefix = heading + '\n\n<b>Выдержки из документов</b>\n\n'
+                    available = MESSAGE_LIMIT - _message_length(prefix)
+                    first_blocks = _source_blocks(ordered[0], first_limit=available)
+                    first = prefix + first_blocks[0]
+                    if (available > 0 and ordered[0].excerpt.strip()
+                            and html.escape(ordered[0].excerpt) in first_blocks[0]
+                            and _message_length(first) <= MESSAGE_LIMIT):
+                        rest = [*first_blocks[1:],
+                                *(block for source in ordered[1:] for block in _source_blocks(source))]
+                        if selected.notice:
+                            notice = html.escape(selected.notice)
+                            rest.append(notice if _message_length(notice) <= MESSAGE_LIMIT
+                                        else 'Дополнительное пояснение не помещается в сообщение.')
+                        responses = _pack_messages([first, *rest])
+                    else:
+                        # The complete evidence may fit in a separate message
+                        # even when it cannot fit beside the summary. Do not
+                        # discard an already confirmed answer in that case.
+                        if _message_length(heading) <= MESSAGE_LIMIT:
+                            rest = [block for source in ordered for block in _source_blocks(source)]
+                            if selected.notice:
+                                notice = html.escape(selected.notice)
+                                rest.append(notice if _message_length(notice) <= MESSAGE_LIMIT
+                                            else 'Дополнительное пояснение не помещается в сообщение.')
+                            responses = _pack_messages([heading, '<b>Выдержки из документов</b>', *rest])
+                        else:
+                            confirmed = False
+                if (generated and not (insufficient or failed) and not (summary and confirmed)
+                        and not selected.notice):
                     responses = _pack_messages(['Не удалось сформировать краткий ответ.', *responses])
         for response in responses:
             if request_versions.get(key) != version:

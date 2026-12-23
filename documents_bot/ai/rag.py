@@ -12,8 +12,15 @@ from typing import Callable, Sequence
 import snowballstemmer
 
 from ..core.models import SearchResult
-from ..core.search import CLAUSE_NUMBER, FORM_WORDS, PAGE_HEADER, QUESTION_WORDS, education_levels, expand_query, passage_education_levels, practice_limit_applies, standard_revisions, tokens
+from ..core.search import (CLAUSE_NUMBER, FORM_FOLLOWUP, FORM_WORDS, PAGE_HEADER, QUESTION_WORDS, ambiguous_forms,
+                           education_levels, expand_query, form_appendix, normalize,
+                           passage_education_levels, practice_limit_applies, standard_revisions, tokens)
 from .evidence import FACTS, MONEY, Fact, money_matches, money_mentions_subject, requested_facts
+from .grounding import (DRAFT_FORMAT, DRAFT_PROMPT, ISSUES, VERIFY_FORMAT, VERIFY_PROMPT,
+                        SCOPE_FORMAT, SCOPE_PROMPT, DEPENDENT_EXCEPTION, _claim_sentences, _independent_rule_issue,
+                        EVIDENCE_ABSENCE, EXCLUDE, INTERNAL_REFERENCE, QUALIFICATION, REQUESTED_LINK_OBJECT, RESTRICTION, education_quantities,
+                        focus_sentences, parse_response, question_levels,
+                        retain_support, rule_passages, scope_projection, support_issue)
 from .table_price import asks_for_named_table_price, simple_table_price, table_summary
 from .table_summary import table_text_candidate
 
@@ -51,6 +58,23 @@ SUMMARY_FORMAT = {
 }
 PASSAGE_BREAK = re.compile(r'(?<!\b[А-ЯЁA-Z])(?<=[.!?])\s+(?=[А-ЯЁA-Z«]|\d+\s+[а-яё])|\n\s*\n')
 PARAGRAPH_BREAK = re.compile(r'\n\s*\n')
+CLAUSE_REFERENCE = re.compile(r'\s*\(\s*(?:пп?\.|пункт\w*)\s*\d+(?:\.\d+)+\s*\)', re.I)
+CLAUSE_REQUEST = re.compile(r'\b(?:пункт\w*|подпункт\w*|раздел\w*|пп?\.)', re.I)
+RULE_PREFIX = re.compile(r'^\d{1,2}(?:\.\d{1,2})+\.?\s+(?=[А-ЯЁ])')
+POLAR_PREAMBLE = re.compile(r'^(?:да|нет)(?:[.!?]|\s*,[^.!?]{1,48}[.!?])\s+\S', re.I)
+UNIVERSAL_QUESTION = re.compile(r'\b(?:всегда|в\s+любом\s+случае)\s+ли\b', re.I)
+AFFIRMATIVE_START = re.compile(r'^\s*да(?:[\s,.!?:;]|$)', re.I)
+DEPENDENT_EXCEPTION_HEAD = re.compile(
+    r'^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:исключени\w*\s+(?:из|для)\s+(?:эт\w*|указанн\w*)\s+правил\w*|'
+    r'за\s+исключением|кроме)\b', re.I)
+PHONE_REQUEST = re.compile(r'\b(?:номер\s+телефон\w*|како\w*\s+телефон\w*|куда\s+звонить)\b', re.I)
+PHONE_NUMBER = re.compile(r'(?<!\d)(?:\+?\d[\s()\-]*){6,14}\d(?!\d)')
+PRICE_REQUEST = re.compile(r'\b(?:сколько\s+рубл\w*|сколько\b[^?!.]{0,80}\bстоит|'
+                           r'какова?\s+(?:цен[аыуеой]|стоимост\w*))\b', re.I)
+FIND_FORM = re.compile(r'\b(?:где\s+(?:можно\s+)?(?:найти|взять|скачать|открыть|получить|искать)'
+                       r'|пришлите|дайте)\b', re.I)
+OPTION_QUESTION = re.compile(r'\bили\b[^?!.]*\bбез\s+([а-яё]+)', re.I)
+OPTION_SENTENCE = re.compile(r'\b(?:Допускается|Разрешается|Можно)\s+не\s+([^.!?]+[.!?])')
 MAX_PASSAGES = 20
 FACT_PASSAGES = 8
 
@@ -65,9 +89,22 @@ class GroundedAnswer:
     missing_facts: tuple[str, ...] = ()
     notice: str = ''
     summary_sources: tuple[SearchResult, ...] = ()
+    summary_issue: str = ''
+    verified_excerpt_sources: tuple[SearchResult, ...] = ()
 
 
 NO_EVIDENCE = GroundedAnswer(INSUFFICIENT_INFORMATION, insufficient=True)
+
+
+@dataclass(frozen=True)
+class _DraftCheck:
+    issue: str
+    evidence: tuple[int, ...] = ()
+    note: str = ''
+    queries: tuple[str, ...] = ()
+    rule: str = ''
+    scope_review: bool = False
+    alternatives: tuple[int, ...] = ()
 
 
 def _normalized_excerpt(text: str) -> str:
@@ -101,10 +138,43 @@ def _grounded_passages(passages: Sequence[SearchResult]) -> GroundedAnswer:
 def _include_forms(answer: GroundedAnswer, forms: Sequence[SearchResult]) -> GroundedAnswer:
     if not forms:
         return answer
-    sources = tuple(replace(form, excerpt=form.form_title, fragment=form.form_title,
-                            continuation=None, table_headers=()) for form in forms)
+    sources = tuple(forms)
     text = '\n'.join(dict.fromkeys(source.excerpt for source in sources))
     return replace(answer, text=text + '\n\n' + answer.text, sources=sources + answer.sources)
+
+
+def _form_summary(forms, question, followup=None):
+    if ambiguous_forms(question, forms):
+        labels = list(dict.fromkeys(f'{form.form_title} · {form.title}'
+                                    + (f' · стр. {form.page}' if form.page is not None else '')
+                                    for form in forms))
+        question = 'Уточните, какая форма нужна:\n' + '\n'.join(labels)
+        return GroundedAnswer(question, insufficient=True, summary_issue='ambiguous_form')
+    directions = []
+    for form in forms:
+        location = []
+        if appendix := form_appendix(form):
+            location.append(f'приложение {appendix}')
+        if form.page is not None:
+            location.append(f'стр. {form.page}')
+        where = f', {", ".join(location)}' if location else ''
+        directions.append(f'{form.form_title} находится в документе «{form.title}»{where}.')
+    summary = '\n'.join(directions)
+    evidence = tuple(forms)
+    result = _grounded_passages(evidence)
+    if followup is not None and followup.summary:
+        summary += '\n' + followup.summary
+        evidence += followup.summary_sources
+        result = _grounded_passages((*result.sources, *followup.sources))
+    elif followup is not None:
+        facts = requested_facts(question)
+        part = FORM_FOLLOWUP.split(question, maxsplit=1)[-1].strip().rstrip('?.!')
+        missing = tuple(fact.label for fact in facts) or (part,)
+        detail = ', '.join(missing)
+        notice = (f'Из-за технического сбоя не удалось проверить следующую часть вопроса: {detail}.'
+                  if followup.failed else f'В найденных документах не удалось подтвердить: {detail}.')
+        result = replace(result, notice=notice, missing_facts=missing, summary_issue='incomplete_coverage')
+    return replace(result, summary=summary, summary_sources=evidence)
 
 
 def _note_phone_check(question: str, answer: GroundedAnswer) -> GroundedAnswer:
@@ -129,6 +199,29 @@ def _note_phone_check(question: str, answer: GroundedAnswer) -> GroundedAnswer:
     return replace(answer, text=answer.text + '\n\n' + notice,
                    missing_facts=answer.missing_facts + ('номер телефона',),
                    notice='\n\n'.join(filter(None, (answer.notice, notice))))
+
+
+def _missing_requested_value(question, sources):
+    if PHONE_REQUEST.search(question) and not any(
+            PHONE_NUMBER.search(_quote_text(source)) for source in sources):
+        return 'номер телефона'
+    if PRICE_REQUEST.search(question) and not any(
+            re.search(MONEY, _quote_text(source), re.I) for source in sources):
+        return 'стоимость'
+    return ''
+
+
+def _check_requested_value_and_polarity(question, answer, sources, issue):
+    if issue != 'ok':
+        return issue
+    if (_missing_requested_value(question, sources)
+            or (PHONE_REQUEST.search(question) and not PHONE_NUMBER.search(answer))
+            or (PRICE_REQUEST.search(question) and not re.search(MONEY, answer, re.I))):
+        return 'incomplete'
+    if (POLAR_PREAMBLE.match(answer) or (UNIVERSAL_QUESTION.search(question)
+            and AFFIRMATIVE_START.match(answer) and EXCLUDE.search(normalize(answer)))):
+        return 'modality'
+    return 'ok'
 
 
 def _form_with_unanswered_parts(forms: Sequence[SearchResult], question: str, *, failure: bool) -> GroundedAnswer | None:
@@ -279,9 +372,15 @@ SUMMARY_SCOPE = re.compile(
 SUMMARY_ABBREVIATION = re.compile(r'(?i:\b(?:им|пп?|подп|ст|см|рис|табл|гг?)\.)$|(?:\b[А-ЯЁA-Z]\.){1,2}$')
 
 
+def _ends_in_abbreviation(text):
+    # «см.» after a magnitude is a unit with sentence punctuation, not a
+    # cross-reference abbreviation such as «см. приложение».
+    return bool(SUMMARY_ABBREVIATION.search(text) and not re.search(r'\d\s*см\.$', text, re.I))
+
+
 def _complete_summary_text(text: str) -> bool:
     return bool(text and len(text) <= SUMMARY_LIMIT and re.match(r'^[А-ЯЁA-Z«]', text)
-                and re.search(r'[.!?]$', text) and not SUMMARY_ABBREVIATION.search(text)
+                and re.search(r'[.!?]$', text) and not _ends_in_abbreviation(text)
                 and '…' not in text and '...' not in text
                 and text.count('«') == text.count('»') and text.count('(') == text.count(')'))
 
@@ -290,10 +389,187 @@ def _summary_sentences(text: str):
     start = 0
     for boundary in PASSAGE_BREAK.finditer(text):
         sentence = text[start:boundary.start()].strip()
-        if not SUMMARY_ABBREVIATION.search(sentence):
+        if not _ends_in_abbreviation(sentence):
             yield start, boundary.start(), sentence
             start = boundary.end()
     yield start, len(text), text[start:].strip()
+
+
+def _rule_fallback(question, selected, rule=''):
+    if len(selected) != 1 or selected[0].table_cells or selected[0].continuation:
+        return ''
+    source = selected[0]
+    text = RULE_PREFIX.sub('', source.excerpt)
+    if _complete_summary_text(text):
+        return text
+    sentences = [sentence for _, _, sentence in _summary_sentences(text)]
+    focus = focus_sentences(question, sentences)
+    if rule:
+        exact = [sentence for sentence in focus if normalize(sentence) in normalize(rule)]
+        if len(exact) == 1 and _complete_summary_text(exact[0]):
+            return exact[0]
+    if len(focus) == 1 and _complete_summary_text(focus[0]):
+        return focus[0]
+    return ''
+
+
+def _complete_fact_candidate(question, selected):
+    """Propose the smallest continuous source text covering recognized parts.
+
+    This only selects a candidate for independent verification. In particular,
+    fact-pattern matches cannot establish that its conditions apply to the question.
+    """
+    facts = requested_facts(question)
+    if len(facts) < 2:
+        return None
+    candidates = []
+    for source in selected:
+        if source.table_cells or source.continuation:
+            continue
+        text = RULE_PREFIX.sub('', source.excerpt)
+        sentences = [sentence for _, _, sentence in _summary_sentences(text)]
+        positions = [[i for i, sentence in enumerate(sentences) if fact.matches(sentence)]
+                     for fact in facts]
+        # Ambiguous occurrences may describe different objects or conditions.
+        if any(len(indices) != 1 for indices in positions):
+            continue
+        first = min(indices[0] for indices in positions)
+        last = max(indices[0] for indices in positions)
+        candidate = ' '.join(sentences[first:last + 1])
+        if _complete_summary_text(candidate) and not SUMMARY_DEPENDENT_START.match(candidate):
+            candidates.append((candidate, source))
+    # Prefer explicitly matching education scope over generic material only
+    # when it resolves the ambiguity. Never join facts from different rules.
+    levels = question_levels(question)
+    if levels:
+        scoped = [(text, source) for text, source in candidates
+                  if passage_education_levels(source) == levels]
+        if scoped:
+            candidates = scoped
+    identities = {(text, source.id) for text, source in candidates}
+    return candidates[0] if len(identities) == 1 else None
+
+
+def _scope_review_candidate(answer, rule, sources):
+    # Reserve the second verification for an independently extracted, literal
+    # prefix of a longer sentence. Other condition failures remain unchanged.
+    if len(sources) != 1 or sources[0].continuation or sources[0].table_cells:
+        return None
+    if _independent_rule_issue(answer, rule) != 'ok':
+        return None
+    prefix = normalize(rule.strip().rstrip('.…'))
+    for sentence in _claim_sentences(sources[0].excerpt):
+        statement = normalize(sentence)
+        if not prefix or not statement.startswith(prefix):
+            continue
+        rest = statement[len(prefix):]
+        if (rest.startswith((',', ' и ')) and RESTRICTION.search(rest)
+                and not EXCLUDE.search(rest)):
+            return sentence[:len(prefix)], sentence[len(prefix):]
+    return None
+
+
+def _requested_option(question, answer, numbered, cited):
+    option = OPTION_QUESTION.search(question)
+    if option is None:
+        return None
+
+    def terms(text):
+        stems = snowballstemmer.stemmer('russian').stemWords(tokens(text))
+        return {re.sub(r'^н[оу]мер\w*$', 'номер', stem) for stem in stems}
+
+    subject = terms(option[1])
+    answer_terms = terms(answer)
+    if not subject or re.search(r'\b(?:без|не)\s+\w+', answer, re.I):
+        return None
+    supports = [numbered[number] for number in cited]
+    matches = []
+    for number, passage in numbered.items():
+        if passage.page is None or not any(
+                source.id == passage.id and source.page is not None
+                and abs(source.page - passage.page) <= 1 for source in supports):
+            continue
+        for match in OPTION_SENTENCE.finditer(passage.excerpt):
+            words = terms(match[1])
+            shared_topic = any(len(word) >= 5 and any(item.startswith(word[:5]) for item in words - subject)
+                               for word in answer_terms - subject)
+            if (all(any(_same_option_stem(term, word) for word in words) for term in subject)
+                    and shared_topic and _complete_summary_text(match[0])):
+                matches.append((number, match[0]))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _same_option_stem(left, right):
+    return left == right or (min(len(left), len(right)) >= 4
+                             and (left.startswith(right) or right.startswith(left)))
+
+
+def _option_addressed(question, answer):
+    option = OPTION_QUESTION.search(question)
+    if option is None:
+        return True
+    stemmer = snowballstemmer.stemmer('russian')
+    def option_stem(word):
+        return re.sub(r'^н[оу]мер\w*$', 'номер', stemmer.stemWord(word))
+
+    subject = option_stem(normalize(option[1]))
+    def same_subject(word):
+        item = option_stem(word)
+        return _same_option_stem(item, subject)
+
+    # When the question explicitly names both variants, mentioning only the
+    # negative one is insufficient even if the verifier accepts the draft.
+    question_words = re.findall(r'[^\W_]+', normalize(question[:option.start()]))
+    asks_positive = any(word == 'с' and index + 1 < len(question_words)
+                        and same_subject(question_words[index + 1])
+                        for index, word in enumerate(question_words))
+    has_positive = False
+    has_negative = False
+    for _, _, sentence in _summary_sentences(answer):
+        words = re.findall(r'[^\W_]+', normalize(sentence))
+        for index, word in enumerate(words):
+            if (word == 'с' and index + 1 < len(words)
+                    and (index == 0 or words[index - 1] != 'не')
+                    and same_subject(words[index + 1])):
+                has_positive = True
+            if word == 'без' or (word == 'не' and index + 1 < len(words)
+                                 and words[index + 1] not in ('позднее', 'ранее', 'более', 'менее')):
+                if any(same_subject(item) for item in words[index + 1:index + 6]):
+                    has_negative = True
+    return has_negative and (not asks_positive or has_positive)
+
+
+def _rule_excerpts(question, answer, rule, passages):
+    # Keep physical page boundaries even when the answer quotes one sentence
+    # from each page. Only remove text outside contiguous literal support.
+    ordered = sorted(passages, key=lambda source: source.page or 0) if (
+        passages and len({source.id for source in passages}) == 1) else list(passages)
+    checked_texts = [normalize(answer), normalize(rule)]
+    shortened = []
+    for source in ordered:
+        if source.continuation or source.table_cells:
+            shortened.append(source)
+            continue
+        text = RULE_PREFIX.sub('', source.excerpt)
+        sentences = list(_summary_sentences(text))
+        positions = [i for i, (_, _, sentence) in enumerate(sentences)
+                     if _complete_summary_text(sentence)
+                     and any(normalize(sentence) in checked for checked in checked_texts)]
+        if not positions:
+            shortened.append(source)
+            continue
+        start, end = sentences[positions[0]][0], sentences[positions[-1]][1]
+        excerpt = text[start:end].strip()
+        remainder = normalize(text[:start] + ' ' + text[end:])
+        if (excerpt == text or not _complete_summary_text(excerpt)
+                or SUMMARY_DEPENDENT_START.match(excerpt)
+                or any(pattern.search(remainder) for pattern in (EXCLUDE, QUALIFICATION, RESTRICTION))):
+            shortened.append(source)
+        else:
+            shortened.append(replace(source, excerpt=excerpt))
+    if shortened != ordered and support_issue(answer, shortened, rule=rule, question=question) == 'ok':
+        return shortened
+    return ordered
 
 
 def _numbered_summary_candidates(source: SearchResult, text: str):
@@ -823,11 +1099,14 @@ class RAGAnswerer:
                   self.answer_prepared('Какая информация?', [source], prepared, allow_summary=False))
         return result is not None and not result.failed
 
-    def prepare_answer(self, question: str, sources: Sequence[SearchResult]):
+    def prepare_answer(self, question: str, sources: Sequence[SearchResult], *, allow_summary: bool = True):
         """Prepare passages once, or return an answer that needs no model."""
         if not sources:
             return NO_EVIDENCE
         if all(source.form_title for source in sources):
+            if self.summary_enabled and allow_summary:
+                followup = NO_EVIDENCE if FORM_FOLLOWUP.search(question) or requested_facts(question) else None
+                return _form_summary(sources, question, followup)
             return _form_with_unanswered_parts(sources, question, failure=False)
         forms = [source for source in sources if source.form_title]
         passages = _candidate_passages(question, [source for source in sources if not source.form_title])
@@ -835,12 +1114,367 @@ class RAGAnswerer:
             return _include_forms(NO_EVIDENCE, forms)
         return forms, passages
 
-    def answer_with_sources(self, question: str, sources: Sequence[SearchResult]) -> GroundedAnswer | None:
+    def answer_with_sources(self, question: str, sources: Sequence[SearchResult], *, allow_summary: bool = True) -> GroundedAnswer | None:
         """Return verified passages and their original source metadata."""
-        prepared = self.prepare_answer(question, sources)
+        prepared = self.prepare_answer(question, sources, allow_summary=allow_summary)
         if isinstance(prepared, GroundedAnswer):
             return prepared
-        return self.answer_prepared(question, sources, prepared)
+        return self.answer_prepared(question, sources, prepared, allow_summary=allow_summary)
+
+    def answer_retrieved(self, question, sources, retrieve):
+        """Answer with full rules from FTS and a separate source verification call."""
+        forms = [source for source in sources if source.form_title]
+        if forms:
+            parts = FORM_FOLLOWUP.split(question, maxsplit=1)
+            followup = None
+            if len(parts) == 2 and not ambiguous_forms(question, forms):
+                scope = '. '.join(dict.fromkeys(f'{form.title}. {form.form_title}' for form in forms))
+                followup = self._answer_rules(f'{scope}. {parts[1]}',
+                                              [source for source in sources if not source.form_title], retrieve)
+            elif requested_facts(question):
+                followup = NO_EVIDENCE
+            return _form_summary(forms, question, followup)
+        if asks_for_named_table_price(question, sources):
+            return self.answer_with_sources(question, sources)
+        if not tokens(question):
+            return NO_EVIDENCE
+        if FIND_FORM.search(question) and FORM_WORDS.intersection(tokens(question)):
+            text = 'В найденных документах не удалось подтвердить, где находится запрошенный бланк.'
+            return replace(NO_EVIDENCE, text=text, summary_issue='no_rule')
+
+        return self._answer_rules(question, sources, retrieve)
+
+    def _answer_rules(self, question, sources, retrieve):
+        fallback = replace(NO_EVIDENCE, summary_issue='no_rule')
+        diagnostic_sources = ()
+        verified_excerpts = ()
+        try:
+            matches = retrieve(question)
+            standards = standard_revisions(question)
+            for code, year in standards:
+                editions = {edition for source in matches or sources
+                            for ref, edition in standard_revisions(f'{source.title} {source.id}')
+                            if ref == code and edition}
+                if not year and len(standards) == 1 and len(editions) > 1:
+                    text = f'Уточните редакцию СТО {code}. Найдены редакции {", ".join(sorted(editions))}.'
+                    return replace(fallback, text=text)
+            if missing := _missing_requested_value(question, matches or sources):
+                return replace(fallback, text=f'В найденных документах не удалось подтвердить: {missing}.')
+            with self._lock:
+                self._ensure_model()
+                reformulations = ()
+                rejected_draft = None
+                searched_again = False
+                checked_alternative = False
+                for attempt in range(3):
+                    accepted_excerpts = ()
+                    passages = rule_passages(question, reformulations, matches or sources)
+                    payload = {'question': question}
+                    if rejected_draft:
+                        payload['rejected_draft'] = rejected_draft
+                    numbered = {number: passage for number, passage in enumerate(passages[:32], 1)}
+                    draft = self._rule_completion(DRAFT_PROMPT, DRAFT_FORMAT, payload, numbered,
+                                                  prompt_budget=3600)
+                    # Missing parts describe this candidate, not an earlier
+                    # draft that may have been replaced on a retry.
+                    fallback = replace(fallback, missing_facts=())
+                    answer = draft['answer'].strip()
+                    if not CLAUSE_REQUEST.search(question):
+                        answer = CLAUSE_REFERENCE.sub('', answer)
+                    selected = [numbered[number] for number in draft['evidence']]
+                    # Preserve earlier search cards when this draft has no
+                    # evidence, but diagnose only the current selection.
+                    diagnostic_sources = tuple(selected)
+                    if selected:
+                        fallback = replace(_grounded_passages(selected), summary_issue='incomplete_coverage')
+                    queries = draft['queries']
+                    if not answer and selected and not queries:
+                        answer = _rule_fallback(question, selected)
+                    # The local verifier rejects an assertion that the source
+                    # lacks information unless that assertion appears in the
+                    # evidence. When the draft itself asks for another search
+                    # and no available passage contains it, search first instead
+                    # of spending a model call on a guaranteed rejection.
+                    absence = tuple(EVIDENCE_ABSENCE.finditer(normalize(answer)))
+                    if queries and absence and any(
+                            not any(match[0] in normalize(' '.join((p.title, *p.table_headers,
+                                                                    _quote_text(p))))
+                                    for p in numbered.values()) for match in absence):
+                        answer = ''
+                    if answer and selected and len(answer) <= 1600 and not INTERNAL_REFERENCE.search(answer):
+                        check = self._verify_draft(question, answer, numbered, draft['evidence'])
+                        if check.scope_review and not checked_alternative:
+                            checked_alternative = True
+                            check = self._verify_scope(question, answer, numbered, check)
+                        if check.issue != 'ok' and check.evidence:
+                            diagnostic_sources = tuple(numbered[number] for number in check.evidence)
+                            fallback = replace(_grounded_passages(diagnostic_sources),
+                                               summary_issue='verification_rejected')
+                            # The independent rule can be a new candidate when a local
+                            # check rejects the paraphrase. It needs its own verdict.
+                            if not checked_alternative:
+                                alternative = check.rule if CLAUSE_REQUEST.search(question) else RULE_PREFIX.sub('', check.rule)
+                                # The verifier's own rule may cover only one requested
+                                # fact. Recover a continuous complete candidate from the
+                                # same cited passage before spending the replacement call.
+                                complete = _complete_fact_candidate(question, diagnostic_sources)
+                                if complete:
+                                    alternative, candidate_source = complete
+                                if not alternative or re.search(r'\.\.\.|…', alternative):
+                                    alternative = _rule_fallback(question, [numbered[number] for number in check.evidence],
+                                                                 check.rule)
+                                if alternative and alternative != answer:
+                                    checked_alternative = True
+                                    alternative_evidence = tuple(check.evidence[:5])
+                                    if complete:
+                                        alternative_evidence = (next(number for number in check.evidence
+                                                                     if numbered[number] == candidate_source),)
+                                    added_option = None
+                                    # Complete a replacement before spending its verification call.
+                                    # The combined candidate still needs independent and local checks.
+                                    if OPTION_QUESTION.search(question):
+                                        option = _requested_option(question, alternative, numbered,
+                                                                   alternative_evidence)
+                                        if option:
+                                            number, sentence = option
+                                            added_option = number
+                                            alternative += ' ' + sentence
+                                            alternative_evidence = tuple(dict.fromkeys(
+                                                (*alternative_evidence, number)))[:5]
+                                    alternative_check = self._verify_draft(question, alternative, numbered,
+                                                                           alternative_evidence)
+                                    if (alternative_check.issue == 'ok'
+                                            and (added_option is None
+                                                 or added_option in alternative_check.evidence)):
+                                        if complete and added_option is None:
+                                            source_number, = alternative_evidence
+                                            if (source_number in alternative_check.evidence and
+                                                    support_issue(alternative, [candidate_source], rule=alternative_check.rule,
+                                                                  question=question,
+                                                                  alternatives=tuple(numbered[i] for i in alternative_check.evidence
+                                                                                     if i != source_number)) == 'ok'):
+                                                alternative_check = replace(alternative_check, evidence=(source_number,))
+                                        answer, check = alternative, alternative_check
+                        if check.issue == 'ok':
+                            # Preserve full source passages only after both verification
+                            # layers accepted the candidate. A later coverage veto may
+                            # still prohibit publishing that candidate as a complete answer.
+                            accepted = [numbered[number] for number in check.evidence]
+                            levels = question_levels(question)
+                            scoped = [source for source in accepted
+                                      if levels and passage_education_levels(source) == levels]
+                            if scoped and scoped != accepted and support_issue(
+                                    answer, scoped, rule=check.rule, question=question,
+                                    alternatives=tuple(source for source in accepted if source not in scoped)) == 'ok':
+                                accepted = scoped
+                            # A partial claim supported by several unrelated documents
+                            # must not turn every cited passage into confirmed evidence.
+                            if len({source.id for source in accepted}) == 1:
+                                accepted_excerpts = _grounded_passages(accepted).sources
+                            option = _requested_option(question, answer, numbered, check.evidence)
+                            if option and checked_alternative:
+                                check = _DraftCheck('condition', note='Ответь на обе альтернативы вопроса.')
+                            elif option:
+                                number, sentence = option
+                                alternative = answer + ' ' + sentence
+                                cited = tuple(dict.fromkeys((*check.evidence, number)))[:5]
+                                checked_alternative = True
+                                alternative_check = self._verify_draft(question, alternative, numbered, cited)
+                                if alternative_check.issue == 'ok' and number in alternative_check.evidence:
+                                    answer, check = alternative, alternative_check
+                                else:
+                                    check = _DraftCheck('condition', note='Ответь на обе альтернативы вопроса.')
+                        if check.issue == 'ok' and not _option_addressed(question, answer):
+                            check = _DraftCheck('incomplete', note='Ответь на обе альтернативы вопроса.')
+                        if check.issue == 'ok':
+                            facts = requested_facts(question)
+                            sentences = [sentence for _, _, sentence in _summary_sentences(answer)]
+                            missing = tuple(dict.fromkeys(fact.label for fact in facts
+                                                          if not any(fact.matches(sentence) for sentence in sentences)))
+                            if len(facts) > 1 and missing:
+                                # This is a coverage veto, not proof that the
+                                # remaining claims are supported or complete.
+                                fallback = replace(fallback, missing_facts=missing)
+                                check = _DraftCheck('incomplete', note='Ответь на все части вопроса: ' + ', '.join(missing))
+                        if check.issue == 'ok':
+                            approved = [numbered[number] for number in check.evidence]
+                            result = _grounded_passages(_rule_excerpts(question, answer, check.rule, approved))
+                            return replace(result, summary=answer, summary_sources=result.sources)
+                        if check.issue == 'incomplete' and accepted_excerpts:
+                            verified_excerpts = accepted_excerpts
+                        fallback = replace(fallback, summary_issue=('incomplete_coverage' if check.issue == 'incomplete'
+                                                                   else 'verification_rejected'))
+                        rejected_draft = {'answer': answer, 'issue': check.issue, 'note': check.note}
+                        queries = [*check.queries, *queries]
+                    else:
+                        rejected_draft = {'issue': 'incomplete'}
+                    if attempt == 2:
+                        break
+                    reformulations = tuple(dict.fromkeys(
+                        query.strip() for query in queries
+                        if isinstance(query, str) and 2 <= len(query.strip()) <= 200
+                        and normalize(query.strip()) != normalize(question.strip())))[:2]
+                    if reformulations and not searched_again:
+                        matches = retrieve(question, reformulations=reformulations)
+                        searched_again = True
+                    elif attempt or not answer or checked_alternative:
+                        break
+        except Exception:
+            logger.warning('Проверяемый краткий ответ недоступен; сохранены результаты поиска')
+            verified_excerpts = tuple(source for source in verified_excerpts if source in fallback.sources)
+            return replace(fallback, verified_excerpt_sources=verified_excerpts,
+                           text='Не удалось сформировать краткий ответ из-за технического сбоя.',
+                           insufficient=False, failed=True, summary_issue='technical_error', missing_facts=())
+        if fallback.missing_facts:
+            text = f'Не удалось сформировать полный ответ: не раскрыто {", ".join(fallback.missing_facts)}.'
+        else:
+            detail = ', '.join(fact.label for fact in requested_facts(question))
+            if missing := _missing_requested_value(question, diagnostic_sources):
+                detail = missing
+            elif not detail and (link_object := REQUESTED_LINK_OBJECT.search(normalize(question))):
+                detail = f'ссылку на {link_object[1]}'
+            text = f'В найденных документах не удалось подтвердить: {detail}.' if detail else INSUFFICIENT_INFORMATION
+        verified_excerpts = tuple(source for source in verified_excerpts if source in fallback.sources)
+        return replace(fallback, verified_excerpt_sources=verified_excerpts, text=text, insufficient=True)
+
+    def _ensure_model(self):
+        if self._model is None:
+            self._model = self.model_factory(model_path=self.model_path, n_ctx=self.context_size,
+                                             verbose=False, n_gpu_layers=self.gpu_layers)
+
+    def _rule_completion(self, prompt, response_format, payload, numbered, *, prompt_budget, required=()):
+        tokenizer = getattr(self._model, 'tokenize', None)
+        accepted = {}
+        max_tokens = min(self.max_tokens, 320) if response_format == VERIFY_FORMAT else self.max_tokens
+        budget = min(prompt_budget, self.context_size - max_tokens - 128)
+        question = payload['question']
+        levels = sorted(question_levels(question))
+
+        def messages():
+            data = {'question': question, 'education_scope': levels, 'sources': list(accepted.values())}
+            data.update(payload)
+            return [{'role': 'system', 'content': prompt},
+                    {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
+
+        def fits():
+            return tokenizer is None or sum(
+                len(tokenizer(item['content'].encode(), add_bos=False, special=True))
+                for item in messages()) <= budget
+
+        for number, passage in numbered.items():
+            source = _model_source(number, passage)
+            if number <= 8 or number in required:
+                scoped_values = education_quantities(passage.excerpt)
+                if scoped_values:
+                    source['education_quantities'] = scoped_values
+                sentences = [sentence for _, _, sentence in _summary_sentences(passage.excerpt)]
+                if len(sentences) > 1:
+                    focus = focus_sentences(question, sentences)
+                    if focus:
+                        source['focus'] = focus
+            accepted[number] = source
+            if not fits():
+                del accepted[number]
+                if number in required:
+                    raise ValueError('evidence exceeds context budget')
+        if not fits():
+            raise ValueError('question exceeds context budget')
+        schema = response_format['schema']
+        evidence = ({'type': 'array', 'maxItems': min(5, len(accepted)),
+                     'items': {'type': 'integer', 'enum': list(accepted)}}
+                    if accepted else {'const': []})
+        properties = dict(schema['properties'], evidence=evidence)
+        bounded_format = dict(response_format, schema=dict(schema, properties=properties))
+        response = self._model.create_chat_completion(messages=messages(), max_tokens=max_tokens,
+                                                      temperature=0, response_format=bounded_format)
+        parsed = parse_response(response, response_format, accepted)
+        parsed['_accepted'] = tuple(accepted)
+        return parsed
+
+    def _verify_draft(self, question, answer, numbered, cited):
+        # Include adjacent pages of cited sources so that a general rule can
+        # be checked against its exceptions even when the draft omitted them.
+        shortlist = {number: numbered[number] for number in cited}
+        cited_pages = {(passage.id, passage.page) for passage in shortlist.values() if passage.page is not None}
+        nearby = {(document, page + offset) for document, page in cited_pages for offset in (-1, 0, 1)}
+        for number, passage in numbered.items():
+            if (passage.id, passage.page) in nearby:
+                shortlist.setdefault(number, passage)
+        for number, passage in numbered.items():
+            if number <= 5:
+                shortlist.setdefault(number, passage)
+        payload = {'question': question, 'answer': answer}
+        check = self._rule_completion(VERIFY_PROMPT, VERIFY_FORMAT, payload, shortlist,
+                                      prompt_budget=4200, required=cited)
+        issue, note, rule, queries = check['issue'], check['note'], check['rule'], check['queries']
+        if (issue not in ISSUES or not isinstance(note, str) or len(note) > 160
+                or not isinstance(rule, str) or len(rule) > 640):
+            return _DraftCheck('unsupported')
+        if issue != 'ok':
+            return _DraftCheck(issue, evidence=tuple(check['evidence']), note=note,
+                               queries=tuple(queries), rule=rule.strip())
+        if not check['evidence'] or not rule.strip() or note.strip() or queries:
+            return _DraftCheck('unsupported', note=note or 'Найди прямое правило или уточни поисковый запрос.',
+                               queries=tuple(queries))
+        # A clearly dependent exception on an adjacent page must not be
+        # silently ignored when it could not fit in the verifier context.
+        visible = set(check.get('_accepted', shortlist))
+        if any(number not in visible and (passage.id, passage.page) in nearby
+               and (DEPENDENT_EXCEPTION_HEAD.search(passage.excerpt) or DEPENDENT_EXCEPTION.search(passage.excerpt))
+               for number, passage in shortlist.items()):
+            return _DraftCheck('incomplete', note='Проверь связанное исключение на соседней странице.')
+        verified = [numbered[number] for number in check['evidence']]
+        verified = retain_support((sentence for _, _, sentence in _summary_sentences(answer)),
+                                  verified, [numbered[number] for number in cited])
+        alternatives = tuple(number for number, passage in shortlist.items()
+                             if number in visible and passage not in verified)
+        issue = support_issue(answer, verified, rule=rule, question=question,
+                              alternatives=tuple(numbered[number] for number in alternatives))
+        issue = _check_requested_value_and_polarity(question, answer, verified, issue)
+        notes = {
+            'modality': 'Сформулируй правило и его условия без вступительного «да» или «нет» и без выводов.',
+            'condition': 'Сохрани условия и исключения, влияющие на ответ.',
+            'quantity': 'Сверь значения и единицы с условиями. Оставь номер пункта в выдержке.',
+            'scope': 'Величина относится к другому уровню образования. Сверь значения для ВО и СПО.',
+            'unsupported': 'Найди прямое правило о запрошенном объекте и этапе. Не объединяй разные процедуры.',
+        }
+        numbers_by_passage = {passage: number for number, passage in numbered.items()}
+        return _DraftCheck(issue, tuple(numbers_by_passage[passage] for passage in verified),
+                           notes.get(issue, ''), rule=rule.strip(),
+                           scope_review=(issue == 'condition' and bool(_scope_review_candidate(answer, rule, verified))),
+                           alternatives=alternatives)
+
+    def _verify_scope(self, question, answer, numbered, check):
+        number, = check.evidence
+        source = numbered[number]
+        split = _scope_review_candidate(answer, check.rule, [source])
+        if split is None:
+            return check
+        main_rule, remainder = split
+        try:
+            decision = self._rule_completion(
+                SCOPE_PROMPT, SCOPE_FORMAT,
+                {'question': question, 'answer': answer,
+                 'main_rule': main_rule, 'remainder': remainder},
+                {number: source}, prompt_budget=2400, required=(number,))
+            if (decision['evidence'] != [number] or decision['queries']
+                    or decision['relation'] != 'independent' or not decision['other_action'].strip()
+                    or normalize(decision['other_action']) not in normalize(remainder)):
+                return check
+            projected = scope_projection(answer, source, main_rule, decision['action'], remainder)
+            if projected is None:
+                return check
+            sentence, prefix = projected
+            issue = support_issue(answer, [source], rule=check.rule, question=question,
+                                  alternatives=tuple(numbered[i] for i in check.alternatives),
+                                  projections=((source, sentence, prefix),))
+            issue = _check_requested_value_and_polarity(question, answer, [source], issue)
+            if issue == 'ok':
+                return replace(check, issue='ok', note='', scope_review=False)
+        except (KeyError, TypeError, ValueError):
+            # A malformed or ungrounded scope answer cannot override a veto.
+            pass
+        return check
 
     def answer_prepared(self, question, sources, prepared, *, allow_summary: bool = True):
         forms, passages = prepared
@@ -870,10 +1504,7 @@ class RAGAnswerer:
             return replace(verified, summary=candidates[0][1], summary_sources=(source,))
         try:
             with self._lock:
-                if self._model is None:
-                    self._model = self.model_factory(model_path=self.model_path,
-                                                     n_ctx=self.context_size, verbose=False,
-                                                     n_gpu_layers=self.gpu_layers)
+                self._ensure_model()
                 tokenizer = getattr(self._model, 'tokenize', None)
                 budget = self.context_size - self.max_tokens
                 def make_messages(items):
