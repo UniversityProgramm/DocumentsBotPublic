@@ -9,7 +9,7 @@ import snowballstemmer
 
 from .search import QUESTION_WORDS, STOP_WORDS, education_levels, normalize, standard_revisions
 from ..ai.queue import RAGQueueFull
-from ..ai.rag import GroundedAnswer, RAGAnswerer
+from ..ai.rag import GroundedAnswer
 
 logger = logging.getLogger(__name__)
 
@@ -71,15 +71,16 @@ def clarification_kind(question, results):
 
 
 def select_documents(results):
-    documents = []
-    seen = set()
-    document_ids = set()
+    by_document = {}
     for result in results:
-        key = (result.id, result.page, result.form_title) if result.form_title else result.id
-        if key in seen or (result.id not in document_ids and len(document_ids) >= 3):
-            continue
-        seen.add(key)
-        document_ids.add(result.id)
+        by_document.setdefault((result.id, result.page) if result.form_title else result.id, result)
+    documents = []
+    ordinary_count = 0
+    for result in by_document.values():
+        if not result.form_title:
+            if ordinary_count >= 3:
+                continue
+            ordinary_count += 1
         documents.append(result)
     return documents
 
@@ -94,7 +95,6 @@ class AnswerSelection:
     overloaded: bool
     notice: str = ""
     summary_sources: tuple = ()
-    verified_excerpt_sources: tuple = ()
 
 
 async def select_answer(question, results, mode, answerer, rag_queue, *, retrieve_rules=None):
@@ -112,8 +112,6 @@ async def select_answer(question, results, mode, answerer, rag_queue, *, retriev
         else:
             answer_with_sources = getattr(answerer, 'answer_with_sources', None)
             prepare = getattr(answerer, 'prepare_answer', None)
-            if isinstance(answerer, RAGAnswerer):
-                prepare = partial(prepare, allow_summary=(mode == 'rag_summary'))
             prepared = (await asyncio.to_thread(prepare, question, results)
                         if prepare is not None else None)
             if isinstance(prepared, GroundedAnswer):
@@ -139,8 +137,7 @@ async def select_answer(question, results, mode, answerer, rag_queue, *, retriev
         logger.error('Генерация ответа недоступна; показаны источники')
         generated = None
     return AnswerSelection(generated, tuple(sources), summary, insufficient, failed, overloaded,
-                           getattr(answer, "notice", ""), getattr(answer, "summary_sources", ()),
-                           tuple(getattr(answer, "verified_excerpt_sources", ())))
+                           getattr(answer, "notice", ""), getattr(answer, "summary_sources", ()))
 
 
 def should_combine_clarification(question, kind, replied):
